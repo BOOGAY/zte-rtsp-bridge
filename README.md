@@ -1,0 +1,138 @@
+# ZTE SmartLife Cloud RTSP Bridge
+
+[English](#english)
+
+将绑定在**中兴智慧生活**云上的小兴看看 SC50 等纯云端摄像头，通过纯 Python 直连中兴云端取流接口，桥接为带认证的标准 RTSP 流，以便接入 NAS / NVR / Home Assistant / Frigate / VLC 等监控与播控软件。**无需运行 Android 模拟器或官方 App**，视频只重新封装，不转码，也不主动录像。
+
+本项目是独立的非官方兼容实现，依赖的第三方服务和接口可能发生变化。请仅用于自己拥有或已获授权访问的设备和账号。相关产品和公司名称归各自所有者所有，本项目与其不存在关联或背书关系。
+
+## 项目优势
+
+- **无需模拟器或官方 App 常驻**：纯 Python 直连中兴云端 `get-stream-token` 接口与云端 RTSP-over-TLS 媒体服务器，可在 Windows / Linux / macOS / NAS / 树莓派轻量常驻。
+- **支持 3K 主码流 + 720p 子码流 + 音频**：在 SC50 上实测主码流为 **2880×1620 HEVC Main 20fps + 16kHz AAC 音频**，子码流（`--sub`）为 **1280×720 HEVC Main 20fps + AAC 音频**。
+- **绕开纯云端锁死**：适用于 65535 个本地 TCP 端口全关、无原生 RTSP/ONVIF 的云端机型，也支持异地访问，无需摄像头所在地额外部署设备。
+- **保留原始编码**：FFmpeg 以 `-c copy` 直接封装为 MPEG-TS 交给 go2rtc，零转码、不主动落盘。
+- **按需取流与自动重连**：go2rtc 有客户端连接时自动拉起 `src/bridge.py`，后台定时发送流控心跳；token 过期或网络抖动时自动重新取流重连。
+
+支持范围取决于账号、设备型号与云端接口；目前已在小兴看看 SC50 上实测通过。
+
+## 架构概览
+
+```text
+SC50 ──(中兴智慧生活云)──▶ vtcp-*.ztehome.com.cn:8000 (RTSP over TLS)
+                                  ▲
+                                  │ 1. GET /api/appgw/v1/api/v3/get-stream-token
+                                  │ 2. 本地 TLS 透传代理（拦截 OPTIONS + 改写请求行域名）
+                                  │ 3. POST /api/scpv2/appnorth/streaming-notify-heartbeat
+                         src/bridge.py ──MPEG-TS (H.265+AAC)──▶ go2rtc (exec 源)
+                                                                      │
+                                                                      ▼
+                                               rtsp://rtsp:<密码>@127.0.0.1:8554/cam1
+```
+
+协议发现过程、本地 TLS 代理为何需要拦截 `OPTIONS` 及完整踩坑记录，详见 [实现说明](docs/PIPELINE.md)。
+
+## 快速开始
+
+需要 [uv](https://docs.astral.sh/uv/) 以及对应平台的 [go2rtc](https://github.com/AlexxIT/go2rtc/releases) 二进制（放到 `bin/go2rtc.exe` 或 `bin/go2rtc`）。
+
+### 1. 配置会话（一次性）
+
+获取 `access_token`、`uid`、`clientid` 与设备 `oid` 的方法见 [会话获取指南](docs/SETUP.md)。拿到后运行：
+
+```bash
+# 交互保存会话到 src/state.json（已 gitignore）
+uv run src/zte_client.py --setup
+
+# 验证能否正常获取云端流地址
+uv run src/zte_client.py --check
+```
+
+### 2. 自测直连取流
+
+```bash
+# 抓取 8 秒 3K 主码流 MPEG-TS（可加 --sub 测试 720p 子码流）
+uv run src/bridge.py --seconds 8 > test.ts
+```
+
+### 3. 启动带认证的 RTSP 服务
+
+- **Windows（前台）**：双击根目录 `start.bat` 或运行 `deploy\start.bat`（首次会自动复制 `config\go2rtc.yaml` 并提示设置 `rtsp_pass.txt`）。
+- **Windows（后台）**：`powershell -ExecutionPolicy Bypass -File deploy\start.ps1`
+- **Linux / macOS / NAS**：`bash deploy/start.sh`
+
+### 4. 验证 RTSP 画面
+
+```bash
+# 查看 go2rtc 状态
+curl http://127.0.0.1:1984/api/streams
+
+# 主码流 (2880x1620 HEVC + AAC)
+ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1" -frames:v 1 main.jpg
+
+# 子码流 (1280x720 HEVC + AAC)
+ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -frames:v 1 sub.jpg
+```
+
+不要提交 `src/state.json`、`config/go2rtc.yaml`、`rtsp_pass.txt`、`rtsp.env` 或任何日志/抓包文件。
+
+## 项目结构与依赖
+
+- `src/zte_client.py`：中兴云端会话保存/读取、`get-stream-token` 取流地址与心跳/停播通知。
+- `src/bridge.py`：本地 RTSP-over-TLS 代理、心跳保活与 FFmpeg 无转码 MPEG-TS 输出。
+- `config/`、`deploy/`：go2rtc 配置模板与 Windows / Linux / macOS 启动脚本。
+- `docs/`：[实现说明](docs/PIPELINE.md) 与 [会话与环境指南](docs/SETUP.md)。
+- `tools/`：可选的逆向抓包、解固定与局域网探测工具。
+- `tests/`：离线单元测试，运行 `uv run --with requests python -m unittest discover -s tests -v`。
+
+第三方依赖由用户单独安装或下载，本仓库不重新分发：[go2rtc](https://github.com/AlexxIT/go2rtc)（MIT）、[requests](https://github.com/psf/requests)（Apache-2.0）、[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)（BSD-2-Clause）、FFmpeg（LGPL/GPL）与 [uv](https://github.com/astral-sh/uv)（Apache-2.0 OR MIT）。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)，详见 [NOTICE](NOTICE)。软件按现状提供，不提供保证。
+
+## 致谢
+
+架构设计与仓库组织参考自 [SilenceX9/ezviz-rtsp-bridge](https://github.com/SilenceX9/ezviz-rtsp-bridge)。
+
+---
+
+<a id="english"></a>
+
+# ZTE SmartLife Cloud RTSP Bridge — English
+
+Bridge cloud-locked ZTE SmartLife cameras (tested with XiaoXingKanKan SC50) directly from ZTE Cloud into authenticated standard RTSP streams for NAS, NVR, Home Assistant, Frigate, FFmpeg, or VLC. **No Android emulator or official app is required at runtime.** It remuxes video and audio without transcoding or recording.
+
+This is an independent, unofficial compatibility project. Third-party cloud interfaces may change. Use it only with devices and accounts you own or are authorized to access. Product and company names belong to their respective owners; no affiliation or endorsement is implied.
+
+## Project highlights
+
+- **Zero emulator / zero app at runtime:** pure Python connects directly to ZTE Cloud (`get-stream-token`) and its RTSP-over-TLS media server; runs lightly on Windows, Linux, macOS, NAS, or Raspberry Pi.
+- **3K main stream + 720p substream + AAC audio:** verified on SC50 at **2880×1620 HEVC Main 20fps + 16kHz AAC** (main) and **1280×720 HEVC Main 20fps + AAC** (`--sub`).
+- **Works on cloud-locked & remote cameras:** no local RTSP/ONVIF ports needed and no hardware required on the camera's LAN.
+- **Original encoding preserved:** FFmpeg remuxes via `-c copy` into MPEG-TS for go2rtc with zero transcoding.
+- **On-demand & auto-reconnect:** go2rtc spawns `src/bridge.py` on demand; background heartbeats keep the stream alive and expired tokens are refreshed automatically.
+
+## Quick start
+
+Requires [uv](https://docs.astral.sh/uv/) and [go2rtc](https://github.com/AlexxIT/go2rtc/releases) placed in `bin/`.
+
+```bash
+# 1. Save your session to src/state.json (see docs/SETUP.md)
+uv run src/zte_client.py --setup
+uv run src/zte_client.py --check
+
+# 2. Optional 8-second MPEG-TS check
+uv run src/bridge.py --seconds 8 > test.ts
+
+# 3. Start go2rtc (Windows: deploy\start.bat or deploy\start.ps1; Linux/macOS: deploy/start.sh)
+deploy\start.bat
+
+# 4. Verify RTSP playback
+ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<PASSWORD>@127.0.0.1:8554/cam1" -frames:v 1 main.jpg
+```
+
+## Tests & license
+
+Run offline unit tests: `uv run --with requests python -m unittest discover -s tests -v`.
+Licensed under [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).

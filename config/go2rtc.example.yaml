@@ -1,0 +1,15 @@
+# go2rtc 配置模板：复制成 config/go2rtc.yaml 再按需修改（该文件已被 .gitignore 忽略）。
+# ${UV}、${DIR}、${RTSP_PASS} 由 deploy/start.bat、deploy/start.ps1 或 deploy/start.sh 自动提供。
+api:
+  listen: "127.0.0.1:1984"    # 管理页仅本机访问
+rtsp:
+  listen: ":8554"
+  username: "rtsp"
+  password: "${RTSP_PASS}"
+webrtc:
+  listen: ""
+streams:
+  # 路径里不能有空格：go2rtc 的 exec 命令按空格拆分
+  # 省略 --oid 时默认使用 src/state.json 中的 oid；多设备可显式传 --oid <OID>
+  cam1: "exec:${UV} run --quiet ${DIR}/src/bridge.py"
+  cam1_sub: "exec:${UV} run --quiet ${DIR}/src/bridge.py --sub"

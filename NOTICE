@@ -1,0 +1,8 @@
+zte-rtsp-bridge
+Copyright 2026 zte-rtsp-bridge contributors
+
+This project is licensed under the Apache License, Version 2.0.
+Architecture and repository layout inspired by SilenceX9/ezviz-rtsp-bridge.
+
+Third-party tools (go2rtc, Frida, FFmpeg, uv, Android SDK) are installed
+separately by the user and are not redistributed with this repository.
