@@ -74,6 +74,15 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1" -frames
 ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -frames:v 1 sub.jpg
 ```
 
+### 可选：同实例整合米家鹿客可视猫眼（实测 CatX）
+
+`go2rtc` 原生内置 `xiaomi://` 源，可在同一套配置里顺带接入米家鹿客可视猫眼（实测 **鹿客智能猫眼 CatX / `loock.cateye.v07`**，输出 **HEVC 1920×1080 15fps + 8kHz G.711 A-law 音频**）：
+
+1. 启动 `go2rtc` 后打开 http://127.0.0.1:1984/add.html → **Xiaomi**，登录米家账号并点 **load devices**。
+2. 将生成的 URL 写入 `config/go2rtc.yaml`；**关键点**：`loock.cateye.v07` 复用 `v06` 的 `cs2` 协议，需把 `model=loock.cateye.v07` 改为 `model=loock.cateye.v06`。
+3. 如遇 `read udp4 ... i/o timeout`，请在 Windows 防火墙放行 `bin/go2rtc.exe` 的专用网络入站，并关闭代理软件的 TUN 模式。
+4. 电池猫眼建议仅用于按需查看或事件抓拍，不建议 7×24 小时连续录像。详见 [会话与环境指南](docs/SETUP.md)。
+
 不要提交 `src/state.json`、`config/go2rtc.yaml`、`rtsp_pass.txt`、`rtsp.env` 或任何日志/抓包文件。
 
 ## 项目结构与依赖
@@ -131,6 +140,8 @@ deploy\start.bat
 # 4. Verify RTSP playback
 ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<PASSWORD>@127.0.0.1:8554/cam1" -frames:v 1 main.jpg
 ```
+
+Optional: you can also expose Mi Home / Lockin smart peephole cameras (tested with **Loock CatX `loock.cateye.v07`** at **1080p HEVC + G.711 A-law audio**) in the same `go2rtc` instance via `Add -> Xiaomi` on `http://127.0.0.1:1984/add.html` — set `model=loock.cateye.v06` to reuse the compatible `cs2` protocol, allow UDP inbound for `go2rtc.exe`, and use on-demand viewing to preserve battery.
 
 ## Tests & license
 

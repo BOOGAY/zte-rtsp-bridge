@@ -13,3 +13,6 @@ streams:
   # 省略 --oid 时默认使用 src/state.json 中的 oid；多设备可显式传 --oid <OID>
   cam1: "exec:${UV} run --quiet ${DIR}/src/bridge.py"
   cam1_sub: "exec:${UV} run --quiet ${DIR}/src/bridge.py --sub"
+  # 可选：同实例整合米家鹿客可视猫眼（CatX loock.cateye.v07 需把 model 写成 loock.cateye.v06 复用 cs2 协议）
+  # 先在 http://127.0.0.1:1984/add.html -> Xiaomi 登录并 load devices，再取消下行注释并填入参数：
+  # cateye: "xiaomi://<MI_UID>:cn@<DEVICE_IP>?did=<DEVICE_DID>&model=loock.cateye.v06"
