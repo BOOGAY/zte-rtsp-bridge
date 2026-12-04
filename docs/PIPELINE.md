@@ -55,6 +55,6 @@ go2rtc（exec 源）──▶ rtsp://rtsp:<密码>@127.0.0.1:8554/cam1（主码�
 
 ## 演进历程简记
 
-1. 早期实测 SC50 本机 65535 个 TCP 端口全关、无原生 RTSP/ONVIF（局域网探测工具已归档在 `tools/lan_probe/`）。
+1. 早期实测 SC50 本机 65535 个 TCP 端口全关、无原生 RTSP/ONVIF。
 2. 中兴安全 SDK 检测 HTTP 代理，导致常规 mitmproxy 抓包失败；中间曾使用「Android 模拟器 + Frida 钩 `MediaCodec` 截流」过渡。
 3. 随后跳过代理、直接在 Java 层钩住 `OkHttp` 与 `IjkMediaPlayer` 拿到完整 `get-stream-token` 与 `rtsp-openssl` 协议细节，最终升级为当前**零模拟器、纯 Python 直连方案**。

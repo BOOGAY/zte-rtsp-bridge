@@ -91,7 +91,6 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -fr
 - `src/bridge.py`：本地 RTSP-over-TLS 代理、心跳保活与 FFmpeg 无转码 MPEG-TS 输出。
 - `config/`、`deploy/`：go2rtc 配置模板与 Windows / Linux / macOS 启动脚本。
 - `docs/`：[实现说明](docs/PIPELINE.md) 与 [会话与环境指南](docs/SETUP.md)。
-- `tools/`：可选的逆向抓包、解固定与局域网探测工具。
 - `tests/`：离线单元测试，运行 `uv run --with requests python -m unittest discover -s tests -v`。
 
 第三方依赖由用户单独安装或下载，本仓库不重新分发：[go2rtc](https://github.com/AlexxIT/go2rtc)（MIT）、[requests](https://github.com/psf/requests)（Apache-2.0）、[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)（BSD-2-Clause）、FFmpeg（LGPL/GPL）与 [uv](https://github.com/astral-sh/uv)（Apache-2.0 OR MIT）。
