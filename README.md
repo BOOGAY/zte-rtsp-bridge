@@ -58,8 +58,12 @@ uv run src/bridge.py --seconds 8 > test.ts
 ### 3. 启动带认证的 RTSP 服务
 
 - **Windows（前台）**：双击根目录 `start.bat` 或运行 `deploy\start.bat`（首次会自动复制 `config\go2rtc.yaml` 并提示设置 `rtsp_pass.txt`）。
-- **Windows（后台）**：`powershell -ExecutionPolicy Bypass -File deploy\start.ps1`
+- **Windows（后台）**：`powershell -NoProfile -File deploy\start.ps1`
 - **Linux / macOS / NAS**：`bash deploy/start.sh`
+
+Windows 两个入口都只启动本目录的 go2rtc，不会关闭其他进程。本目录已有实例时会提示退出。
+重启前请核对进程路径和 PID，手动停止对应实例。若端口被其他服务占用，请检查配置和 `logs/go2rtc_err.log`。
+安装目录和 uv 可执行文件路径不能包含空白。前台首次输入密码时不会回显，保存在本机 `rtsp_pass.txt`。
 
 ### 4. 验证 RTSP 画面
 
@@ -89,9 +93,14 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -fr
 
 - `src/zte_client.py`：中兴云端会话保存/读取、`get-stream-token` 取流地址与心跳/停播通知。
 - `src/bridge.py`：本地 RTSP-over-TLS 代理、心跳保活与 FFmpeg 无转码 MPEG-TS 输出。
+- `src/stream_runtime.py`：父进程退出检测、FFmpeg 子进程回收、限长诊断及可中断的重试等待。
 - `config/`、`deploy/`：go2rtc 配置模板与 Windows / Linux / macOS 启动脚本。
 - `docs/`：[实现说明](docs/PIPELINE.md) 与 [会话与环境指南](docs/SETUP.md)。
-- `tests/`：离线单元测试，运行 `uv run --with requests python -m unittest discover -s tests -v`。
+- `tests/`：运行 `uv run --with requests --with imageio-ffmpeg python -m unittest discover -s tests -v`。
+  测试使用合成视频和模拟接口，不访问摄像头。省略 imageio-ffmpeg 时跳过真实编解码测试。
+
+连续短时失败会逐步延长重试间隔，最长 30 秒。一次持续运行 20 秒后，重试间隔恢复到初始值。
+FFmpeg 的标准输出仅保留视频流，错误输出持续读取并只记录类别。自测时长约束取流和重试，退出还需等待子进程回收和最后一次停播请求。
 
 第三方依赖由用户单独安装或下载，本仓库不重新分发：[go2rtc](https://github.com/AlexxIT/go2rtc)（MIT）、[requests](https://github.com/psf/requests)（Apache-2.0）、[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)（BSD-2-Clause）、FFmpeg（LGPL/GPL）与 [uv](https://github.com/astral-sh/uv)（Apache-2.0 OR MIT）。
 
@@ -144,5 +153,5 @@ Optional: you can also expose Mi Home / Lockin smart peephole cameras (tested wi
 
 ## Tests & license
 
-Run offline unit tests: `uv run --with requests python -m unittest discover -s tests -v`.
+Run offline tests including the synthetic FFmpeg round trip with `uv run --with requests --with imageio-ffmpeg python -m unittest discover -s tests -v`.
 Licensed under [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).

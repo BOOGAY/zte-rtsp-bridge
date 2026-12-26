@@ -5,51 +5,78 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File deploy\start.ps1
 #>
+param([switch]$Foreground)
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if ($root -match '\s') {
-    throw "安装目录不能有空格: $root"
-}
-
-$stateFile = Join-Path $root 'src\state.json'
-if (-not (Test-Path $stateFile)) {
-    throw "缺少 $stateFile，请先运行: uv run src/zte_client.py --setup"
-}
-
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$exe = Join-Path $root 'bin\go2rtc.exe'
 $cfg = Join-Path $root 'config\go2rtc.yaml'
-if (-not (Test-Path $cfg)) {
-    Copy-Item (Join-Path $root 'config\go2rtc.example.yaml') $cfg
-}
-
 $passFile = Join-Path $root 'rtsp_pass.txt'
-if (-not (Test-Path $passFile)) {
-    throw "缺少 $passFile，请先创建（写入一行 RTSP 密码）或运行 deploy\start.bat 初始化。"
-}
-$env:RTSP_PASS = (Get-Content -Raw $passFile).Trim()
-
-$uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+$uvCmd = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue
 $uvPath = if ($uvCmd) { $uvCmd.Source } else { Join-Path $env:USERPROFILE '.local\bin\uv.exe' }
-if (-not (Test-Path $uvPath)) {
-    throw "未找到 uv，请先安装 https://docs.astral.sh/uv/"
+
+if ($root -match '\s' -or $uvPath -match '\s') {
+    throw "安装目录及 uv 路径不能有空格。"
+}
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "缺少 $exe" }
+if (-not (Test-Path -LiteralPath $uvPath -PathType Leaf)) { throw "未找到 uv" }
+if (-not (Test-Path -LiteralPath (Join-Path $root 'src\state.json') -PathType Leaf)) {
+    throw "缺少 src\state.json，请先完成会话设置。"
+}
+# Never stop a process on the basis of its name. Leave running instances alone.
+$existing = Get-Process -Name go2rtc -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $exe }
+if ($existing) {
+    throw "本目录的 go2rtc 已在运行。若需重启，请先手动停止该实例。"
+}
+if (-not (Test-Path -LiteralPath $cfg)) {
+    [IO.File]::Copy((Join-Path $root 'config\go2rtc.example.yaml'), $cfg, $false)
 }
 
-$env:UV = $uvPath -replace '\\', '/'
-$env:DIR = $root -replace '\\', '/'
+if (Test-Path -LiteralPath $passFile -PathType Leaf) {
+    $password = [IO.File]::ReadAllText($passFile).TrimEnd([char[]]"`r`n")
+} elseif ($Foreground) {
+    $secret = Read-Host '设置 RTSP 密码（保存到本机 rtsp_pass.txt）' -AsSecureString
+    $password = [Net.NetworkCredential]::new('', $secret).Password
+} else {
+    throw "缺少 rtsp_pass.txt，请先运行 deploy\start.bat 初始化。"
+}
+if ([string]::IsNullOrWhiteSpace($password) -or $password -match '[\r\n]') {
+    throw "RTSP 密码必须是单行非空文本。"
+}
+if (-not (Test-Path -LiteralPath $passFile)) {
+    [IO.File]::WriteAllText($passFile, $password)
+}
 
-Get-Process go2rtc -ErrorAction SilentlyContinue | Stop-Process -Force
-
-$logDir = Join-Path $root 'logs'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-
-Start-Process -FilePath (Join-Path $root 'bin\go2rtc.exe') `
-    -ArgumentList '-config', $cfg `
-    -WorkingDirectory $root `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput (Join-Path $logDir 'go2rtc.log') `
-    -RedirectStandardError (Join-Path $logDir 'go2rtc_err.log')
-
-Write-Host "已后台启动 go2rtc（纯 Python 直连云端，无需模拟器）。"
-Write-Host "主码流 (3K):  rtsp://rtsp:***@127.0.0.1:8554/cam1"
-Write-Host "子码流(720p): rtsp://rtsp:***@127.0.0.1:8554/cam1_sub"
-Write-Host "API 状态:     http://127.0.0.1:1984/api/streams"
+$previous = @($env:RTSP_PASS, $env:UV, $env:DIR)
+try {
+    $env:RTSP_PASS = $password
+    $env:UV = $uvPath -replace '\\', '/'
+    $env:DIR = $root -replace '\\', '/'
+    if ($Foreground) {
+        Write-Host "主码流 /cam1，子码流 /cam1_sub，按 Ctrl+C 停止。"
+        Push-Location -LiteralPath $root
+        try {
+            & $exe -config $cfg
+            if ($LASTEXITCODE -ne 0) { throw "go2rtc 退出，状态码 $LASTEXITCODE" }
+        } finally {
+            Pop-Location
+        }
+    } else {
+        $logDir = Join-Path $root 'logs'
+        [IO.Directory]::CreateDirectory($logDir) | Out-Null
+        $process = Start-Process -FilePath $exe -ArgumentList '-config', $cfg `
+            -WorkingDirectory $root -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput (Join-Path $logDir 'go2rtc.log') `
+            -RedirectStandardError (Join-Path $logDir 'go2rtc_err.log')
+        if ($process.WaitForExit(800)) {
+            throw "go2rtc 启动后立即退出，请检查 logs\go2rtc_err.log。"
+        }
+        Write-Host "go2rtc 已启动，PID $($process.Id)。"
+        Write-Host "主码流 rtsp://rtsp:***@127.0.0.1:8554/cam1"
+        Write-Host "子码流 rtsp://rtsp:***@127.0.0.1:8554/cam1_sub"
+        Write-Host "API http://127.0.0.1:1984/api/streams"
+    }
+} finally {
+    $env:RTSP_PASS, $env:UV, $env:DIR = $previous
+}
