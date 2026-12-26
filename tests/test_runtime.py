@@ -110,6 +110,20 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(get.call_count, 1)
         self.assertLessEqual(get.call_args.kwargs["timeout"], (start + 0.15) - start)
 
+    @patch.object(bridge.zte, "get_stream_token", side_effect=ValueError("sensitive"))
+    def test_deadline_at_retry_time_never_starts_a_second_request(self, get):
+        for budget in (0.0001, 4.999, 5.0):
+            with self.subTest(budget=budget):
+                stop = threading.Event()
+                get.reset_mock()
+                with patch.object(bridge.time, "monotonic", return_value=100.0), \
+                     patch.object(stop, "wait", side_effect=AssertionError("unreachable retry")), \
+                     redirect_stderr(io.StringIO()) as log:
+                    rc = bridge.stream({}, "oid", 2, "", None, stop, 100.0 + budget)
+                self.assertEqual(rc, 1)
+                get.assert_called_once()
+                self.assertNotIn("sensitive", log.getvalue())
+
     @patch.object(bridge, "run_ffmpeg", side_effect=[(1, "stream error", False), FileNotFoundError()])
     @patch.object(bridge, "TlsRtspProxy")
     @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})

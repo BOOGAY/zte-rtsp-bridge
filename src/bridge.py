@@ -263,7 +263,7 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
             # Requests exceptions can include credentials in the query string.
             failures += 1
             delay = retry_delay(failures, setup=True)
-            log(f"获取流地址或建立代理失败 ({type(exc).__name__})，{delay:g} 秒后重试")
+            reason = f"获取流地址或建立代理失败 ({type(exc).__name__})"
         else:
             with closing(proxy):
                 cmd = build_ffmpeg_cmd(ffmpeg, proxy.local_url, no_audio=no_audio)
@@ -280,8 +280,14 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
                 break
             failures = 1 if time.monotonic() - attempt_start >= 20 else failures + 1
             delay = retry_delay(failures, setup=False)
-            log(f"FFmpeg 退出 rc={code} ({reason})，{delay:g} 秒后重试")
-        stop.wait(remaining(deadline, delay))
+            reason = f"FFmpeg 退出 rc={code} ({reason})"
+        # A Windows timed wait can wake a fraction early. If the next attempt
+        # cannot fit, do not start a request with a near-zero network timeout.
+        if deadline is not None and time.monotonic() + delay >= deadline:
+            log(f"{reason}，剩余自测时间不足以重试")
+            break
+        log(f"{reason}，{delay:g} 秒后重试")
+        stop.wait(delay)
     if deadline is not None and not completed:
         log("自测结束，未收到 FFmpeg 有效输出的进度记录")
         return 1
