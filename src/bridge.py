@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import signal
 import re
 import socket
@@ -34,6 +35,7 @@ from contextlib import closing, suppress
 from pathlib import Path
 from urllib.parse import urlparse
 
+LAUNCHER_PID = os.getppid()
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -265,19 +267,25 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
         else:
             with closing(proxy):
                 cmd = build_ffmpeg_cmd(ffmpeg, proxy.local_url, no_audio=no_audio)
+                if deadline is not None:
+                    # Only timed self-tests need positive evidence of bytes written.
+                    cmd[1:1] = ["-progress", "pipe:2", "-stats_period", "0.2", "-nostats"]
                 try:
-                    code, reason = run_ffmpeg(cmd, out, stop, deadline)
+                    code, reason, has_output = run_ffmpeg(cmd, out, stop, deadline)
                 except OSError as exc:
                     log(f"无法启动 FFmpeg ({type(exc).__name__})")
                     return 1
-                completed |= code == 0 or not remaining(deadline, 1.0)
+                completed |= has_output
             if stop.is_set() or not remaining(deadline, 1.0):
                 break
             failures = 1 if time.monotonic() - attempt_start >= 20 else failures + 1
             delay = retry_delay(failures, setup=False)
             log(f"FFmpeg 退出 rc={code} ({reason})，{delay:g} 秒后重试")
         stop.wait(remaining(deadline, delay))
-    return 0 if stop.is_set() or completed else 1
+    if deadline is not None and not completed:
+        log("自测结束，未收到 FFmpeg 有效输出的进度记录")
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -297,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     deadline = time.monotonic() + args.seconds if args.seconds else None
 
     stop = threading.Event()
-    monitor = watch_parent(stop) if deadline is None else None
+    monitor = watch_parent(stop, LAUNCHER_PID) if deadline is None else None
     heartbeat = start_heartbeat_loop(state, oid, stop)
     try:
         return stream(state, oid, quality, ffmpeg, out, stop, deadline, no_audio=args.no_audio)

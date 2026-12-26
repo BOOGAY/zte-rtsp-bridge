@@ -25,11 +25,12 @@ class ProcessTests(unittest.TestCase):
         from imageio_ffmpeg import get_ffmpeg_exe
 
         binary = get_ffmpeg_exe()
-        cmd = [binary, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+        cmd = [binary, "-progress", "pipe:2", "-nostats", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
                "-frames:v", "30", "-c:v", "mpeg2video", "-f", "mpegts", "pipe:1"]
         with tempfile.TemporaryFile() as out:
-            code, reason = runtime.run_ffmpeg(cmd, out, threading.Event(), time.monotonic() + 10)
+            code, reason, has_output = runtime.run_ffmpeg(cmd, out, threading.Event(), time.monotonic() + 10)
             self.assertEqual(code, 0, reason)
+            self.assertTrue(has_output)
             out.seek(0)
             ts = out.read()
         self.assertGreater(len(ts), 5000)
@@ -47,7 +48,7 @@ class ProcessTests(unittest.TestCase):
         )]
         with tempfile.TemporaryFile() as out:
             result = runtime.run_ffmpeg(cmd, out, threading.Event(), time.monotonic() + 8)
-            self.assertEqual(result, (0, "timed out"))
+            self.assertEqual(result, (0, "timed out", False))
             out.seek(0)
             self.assertEqual(out.read(), b"\x00\xffmpeg")
 
@@ -55,7 +56,8 @@ class ProcessTests(unittest.TestCase):
         cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
         start = time.monotonic()
         with tempfile.TemporaryFile() as out:
-            code, _ = runtime.run_ffmpeg(cmd, out, threading.Event(), start + 0.15)
+            code, _, has_output = runtime.run_ffmpeg(cmd, out, threading.Event(), start + 0.15)
+        self.assertFalse(has_output)
         self.assertNotEqual(code, 0)
         self.assertLess(time.monotonic() - start, 4.0)
         self.assertFalse(any(t.name == "ffmpeg-stderr" for t in threading.enumerate()))
@@ -108,7 +110,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(get.call_count, 1)
         self.assertLessEqual(get.call_args.kwargs["timeout"], (start + 0.15) - start)
 
-    @patch.object(bridge, "run_ffmpeg", side_effect=[(1, "stream error"), FileNotFoundError()])
+    @patch.object(bridge, "run_ffmpeg", side_effect=[(1, "stream error", False), FileNotFoundError()])
     @patch.object(bridge, "TlsRtspProxy")
     @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
     def test_session_retries_and_closes_proxy_even_on_spawn_error(self, get, proxy, run):
@@ -121,6 +123,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
         self.assertEqual(proxy.return_value.close.call_count, 2)
         stop.wait.assert_called_once_with(1.0)
+
+    @patch.object(bridge, "TlsRtspProxy")
+    @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
+    def test_timed_run_requires_progress(self, get, proxy):
+        for evidence in (False, True):
+            stop = threading.Event()
+            def end_session(cmd, *args):
+                self.assertIn("-progress", cmd)
+                stop.set()
+                return -1, "stream error", evidence
+            with patch.object(bridge, "run_ffmpeg", side_effect=end_session), redirect_stderr(io.StringIO()):
+                rc = bridge.stream({}, "oid", 2, "ffmpeg", None, stop, time.monotonic() + 10)
+            self.assertEqual(rc, 0 if evidence else 1)
 
     @patch.object(bridge, "TlsRtspProxy")
     def test_cancel_while_obtaining_url(self, proxy):

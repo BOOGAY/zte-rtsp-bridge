@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 import time
 from typing import BinaryIO
 
 
-def watch_parent(stop: threading.Event) -> threading.Thread:
+def watch_parent(stop: threading.Event, parent: int | None = None) -> threading.Thread:
     """Ask the main loop to clean up when its launcher exits, including on Windows."""
-    parent = os.getppid()
+    if parent is None:
+        parent = os.getppid()
 
     def watch() -> None:
         if os.name == "nt":
@@ -66,13 +68,17 @@ def terminate_and_reap(proc: subprocess.Popen, grace: float = 2.0) -> None:
 
 
 def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
-               deadline: float | None) -> tuple[int, str]:
+               deadline: float | None) -> tuple[int, str, bool]:
     """Forward stdout directly. Drain stderr even while waiting, keeping at most 4 KiB."""
     tail = bytearray()
+    has_output = False
 
     def drain(pipe: BinaryIO) -> None:
-        while chunk := pipe.read(16384):
+        nonlocal has_output
+        while chunk := pipe.read1(16384):
             tail.extend(chunk)
+            if deadline is not None and not has_output:
+                has_output = bool(re.search(rb"(?m)^total_size=\s*[1-9]", tail))
             del tail[:-4096]
 
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE) as proc:
@@ -99,4 +105,4 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
             if signature in lower:
                 reason = signature.decode("ascii")
                 break
-        return proc.returncode, reason
+        return proc.returncode, reason, has_output

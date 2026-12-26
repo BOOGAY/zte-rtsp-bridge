@@ -3,7 +3,7 @@
 .SYNOPSIS
   后台启动 zte-rtsp-bridge（纯 Python + go2rtc，无需模拟器）。
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File deploy\start.ps1
+  powershell -NoProfile -ExecutionPolicy RemoteSigned -File deploy\start.ps1
 #>
 param([switch]$Foreground)
 
