@@ -20,6 +20,32 @@ import stream_runtime as runtime
 
 
 class ProcessTests(unittest.TestCase):
+    def test_progress_tracks_advancing_video_not_bytes_or_identical_frames(self):
+        tracker = runtime.VideoProgress()
+        tracker.feed(b"total_size=200\nfra")
+        self.assertIsNone(tracker.last_video)
+        tracker.feed(b"me=  11\r\n")
+        first = tracker.last_video
+        self.assertIsNotNone(first)
+        tracker.feed(b"frame=11\ntotal_size=900\n")
+        self.assertEqual(tracker.last_video, first)
+        self.assertEqual(tracker.bytes_written, 900)
+        tracker.feed(b"frame=12\n")
+        self.assertEqual(tracker.frames, 12)
+
+    def test_stuck_process_is_reaped_even_if_audio_bytes_continue(self):
+        cmd = [sys.executable, "-c", (
+            "import sys, time\n"
+            "for n in range(150):\n"
+            " print('frame=1\\ntotal_size=' + str(n*188), file=sys.stderr, flush=True)\n"
+            " time.sleep(0.03)\n"
+        )]
+        with tempfile.TemporaryFile() as out:
+            code, reason, ok = runtime.run_ffmpeg(cmd, out, threading.Event(), None, stall_timeout=0.2)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(reason, "video stalled")
+        self.assertFalse(ok)
+
     @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
     def test_real_ffmpeg_transport_stream(self):
         from imageio_ffmpeg import get_ffmpeg_exe
@@ -56,7 +82,8 @@ class ProcessTests(unittest.TestCase):
         cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
         start = time.monotonic()
         with tempfile.TemporaryFile() as out:
-            code, _, has_output = runtime.run_ffmpeg(cmd, out, threading.Event(), start + 0.15)
+            code, reason, has_output = runtime.run_ffmpeg(cmd, out, threading.Event(), start + 0.15)
+        self.assertEqual(reason, "deadline")
         self.assertFalse(has_output)
         self.assertNotEqual(code, 0)
         self.assertLess(time.monotonic() - start, 4.0)
@@ -146,10 +173,30 @@ class SessionTests(unittest.TestCase):
             def end_session(cmd, *args):
                 self.assertIn("-progress", cmd)
                 stop.set()
-                return -1, "stream error", evidence
+                return -1, "deadline", evidence
             with patch.object(bridge, "run_ffmpeg", side_effect=end_session), redirect_stderr(io.StringIO()):
                 rc = bridge.stream({}, "oid", 2, "ffmpeg", None, stop, time.monotonic() + 10)
             self.assertEqual(rc, 0 if evidence else 1)
+
+    @patch.object(bridge, "TlsRtspProxy")
+    @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
+    def test_early_video_then_failure_is_not_a_successful_timed_run(self, get, proxy):
+        with patch.object(bridge, "run_ffmpeg", return_value=(1, "stream error", True)), \
+             redirect_stderr(io.StringIO()):
+            rc = bridge.stream({}, "oid", 2, "ffmpeg", None, threading.Event(), time.monotonic() + 0.5)
+        self.assertEqual(rc, 1)
+
+    @patch.object(bridge, "TlsRtspProxy")
+    @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
+    def test_reaping_an_early_exit_after_deadline_does_not_count_as_success(self, get, proxy):
+        clock = Mock(return_value=10.0)
+        def exit_while_reaping(*args):
+            clock.return_value = 13.0
+            return 1, "stream error", True
+        with patch.object(bridge.time, "monotonic", clock), \
+             patch.object(bridge, "run_ffmpeg", side_effect=exit_while_reaping), \
+             redirect_stderr(io.StringIO()):
+            self.assertEqual(bridge.stream({}, "oid", 2, "ffmpeg", None, threading.Event(), 12.0), 1)
 
     @patch.object(bridge, "TlsRtspProxy")
     def test_cancel_while_obtaining_url(self, proxy):

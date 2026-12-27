@@ -37,7 +37,7 @@ go2rtc（exec 源）──▶ rtsp://rtsp:<密码>@127.0.0.1:8554/cam1（主码�
 1. **TLS 通道内使用 `rtsp://` 而非 `rtsps://`**：官方定制版 `ijkplayer` 对 `rtsp://` 地址开启 `rtsp-openssl=1`，即底层走 TLS 握手（使用私有 CA），但 RTSP 请求行中仍然写 `rtsp://vtcp-...:8000/...`。如果直接把 `rtsps://` 喂给标准 FFmpeg，FFmpeg 会在请求行写 `rtsps://` 导致服务器返回 `400 Bad Request`。
 2. **拒绝 `OPTIONS` 方法**：官方播放器显式设置了 `rtsp-options=0`，直接发 `DESCRIBE`。标准 FFmpeg 默认先发 `OPTIONS`，服务器同样会回 `400 Bad Request`。
 
-`src/bridge.py` 中的 `TlsRtspProxy` 用约 60 行 Python 标准库 `socket` + `ssl` 干净地解决了上述两点，因此标准 FFmpeg 即可直接 `-c copy` 拉流并保留完整音视频轨道。
+`src/bridge.py` 中的 `TlsRtspProxy` 负责本地监听、云端 TLS 连接及退出时回收。`src/rtsp_protocol.py` 双向按 RTSP 消息或交错媒体帧转发，避免把本地 OPTIONS 响应插进半帧。端口省略时使用 8000。FFmpeg 只看到回环地址和查询占位符，代理在上行请求的 URI 中恢复签名参数。连接与握手中的套接字可随代理关闭。系统 DNS 解析不能被强制中断，最多允许两个未返回的后台解析，代理关闭时不再等待它们。
 
 ## 接口速查
 

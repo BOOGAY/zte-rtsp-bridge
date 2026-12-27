@@ -94,13 +94,15 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -fr
 - `src/zte_client.py`：中兴云端会话保存/读取、`get-stream-token` 取流地址与心跳/停播通知。
 - `src/bridge.py`：本地 RTSP-over-TLS 代理、心跳保活与 FFmpeg 无转码 MPEG-TS 输出。
 - `src/stream_runtime.py`：父进程退出检测、FFmpeg 子进程回收、限长诊断及可中断的重试等待。
+- `src/rtsp_protocol.py` 负责解析流地址、拆分 RTSP 消息及交错帧。FFmpeg 命令使用回环地址及占位参数，签名查询参数只在代理内存中还原。
 - `config/`、`deploy/`：go2rtc 配置模板与 Windows / Linux / macOS 启动脚本。
 - `docs/`：[实现说明](docs/PIPELINE.md) 与 [会话与环境指南](docs/SETUP.md)。
 - `tests/`：运行 `uv run --with requests --with imageio-ffmpeg python -m unittest discover -s tests -v`。
   测试使用合成视频和模拟接口，不访问摄像头。省略 imageio-ffmpeg 时跳过真实编解码测试。
 
 连续短时失败会逐步延长重试间隔，最长 30 秒。一次持续运行 20 秒后，重试间隔恢复到初始值。
-限时自测要求 FFmpeg 报告非零输出字节数。未收到进度记录时命令返回非零，实际画面仍需解码确认。
+常驻模式等待首帧最多 30 秒。视频帧数连续 20 秒未增加会回收进程并重连，即使音频仍在输出。
+限时自测要求 FFmpeg 运行至截止时刻，已输出非零字节且最近 3 秒内有新视频帧。启动及探测也占用时间，网络较慢时可将 `--seconds` 延长到 15。自测成功只代表转封装进度，实际画面还需解码确认。
 FFmpeg 的标准输出仅保留视频流，错误输出持续读取并只记录类别。自测时长约束取流和重试，退出还需等待子进程回收和最后一次停播请求。
 
 第三方依赖由用户单独安装或下载，本仓库不重新分发：[go2rtc](https://github.com/AlexxIT/go2rtc)（MIT）、[requests](https://github.com/psf/requests)（Apache-2.0）、[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)（BSD-2-Clause）、FFmpeg（LGPL/GPL）与 [uv](https://github.com/astral-sh/uv)（Apache-2.0 OR MIT）。

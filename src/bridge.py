@@ -25,7 +25,6 @@ import argparse
 import math
 import os
 import signal
-import re
 import socket
 import ssl
 import sys
@@ -33,7 +32,6 @@ import threading
 import time
 from contextlib import closing, suppress
 from pathlib import Path
-from urllib.parse import urlparse
 
 LAUNCHER_PID = os.getppid()
 HERE = Path(__file__).resolve().parent
@@ -41,28 +39,13 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import zte_client as zte  # noqa: E402
-from stream_runtime import remaining, retry_delay, run_ffmpeg, watch_parent  # noqa: E402
+from stream_runtime import remaining, resolve_stream, retry_delay, run_ffmpeg, watch_parent  # noqa: E402
 
-CSEQ_RE = re.compile(rb"CSeq:\s*(\d+)", re.I)
+from rtsp_protocol import Endpoint, build_options_reply, messages, rewrite_rtsp_header  # noqa: E402,F401
 
 
 def log(msg: str) -> None:
     print(f"{time.strftime('%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
-
-
-def build_options_reply(hdr: bytes) -> bytes:
-    """中兴云端 RTSP 服务端拒绝 OPTIONS（返回 400），由本地代理直接回应标准 200 OK。"""
-    m = CSEQ_RE.search(hdr)
-    cseq = m.group(1) if m else b"1"
-    return (
-        b"RTSP/1.0 200 OK\r\n"
-        b"CSeq: " + cseq + b"\r\n"
-        b"Public: DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"
-    )
-
-
-def rewrite_rtsp_header(hdr: bytes, local_authority: str, remote_authority: str) -> bytes:
-    return hdr.replace(local_authority.encode("ascii"), remote_authority.encode("ascii"))
 
 
 def build_ffmpeg_cmd(ffmpeg_exe: str, rtsp_url: str, *, no_audio: bool = False) -> list[str]:
@@ -71,6 +54,9 @@ def build_ffmpeg_cmd(ffmpeg_exe: str, rtsp_url: str, *, no_audio: bool = False) 
         "-hide_banner",
         "-loglevel",
         "error",
+        "-progress", "pipe:2",
+        "-stats_period", "0.5",
+        "-nostats",
         "-rtsp_transport",
         "tcp",
         "-i",
@@ -86,28 +72,27 @@ class TlsRtspProxy:
     """本地明文 RTSP ⇄ 云端 RTSP-over-TLS（使用 rtsp:// 请求行 + 拦截 OPTIONS）轻量代理。"""
 
     def __init__(self, remote_url: str, *, ca_file: str | None = None, verify_tls: bool = False) -> None:
-        u = urlparse(remote_url)
-        if not u.hostname:
-            raise ValueError("无效的 RTSP 地址")
-        self.remote_host = u.hostname
-        self.remote_port = u.port or 8000
-        self.remote_authority = f"{self.remote_host}:{self.remote_port}"
+        self.endpoint = Endpoint(remote_url)
         self.ca_file = ca_file
         self.verify_tls = verify_tls
 
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()
+        self._workers: set[threading.Thread] = set()
         self._closed = threading.Event()
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._srv.bind(("127.0.0.1", 0))
-        self._srv.settimeout(0.25)
-        self._srv.listen(4)
-        self.local_port = self._srv.getsockname()[1]
-        self.local_authority = f"127.0.0.1:{self.local_port}"
-        self.local_url = remote_url.replace(self.remote_authority, self.local_authority, 1)
-        self._listener = threading.Thread(target=self._accept_loop, name="rtsp-listener", daemon=True)
-        self._listener.start()
+        try:
+            self._srv.bind(("127.0.0.1", 0))
+            self._srv.settimeout(0.25)
+            self._srv.listen(4)
+            self.local_port = self._srv.getsockname()[1]
+            self.local_authority = f"127.0.0.1:{self.local_port}"
+            self.local_url = self.endpoint.local_url(self.local_authority)
+            self._listener = threading.Thread(target=self._accept_loop, name="rtsp-listener", daemon=True)
+            self._listener.start()
+        except BaseException:
+            self._srv.close()
+            raise
 
     def _make_ssl_ctx(self) -> ssl.SSLContext:
         ctx = ssl.create_default_context(cafile=self.ca_file)
@@ -132,6 +117,26 @@ class TlsRtspProxy:
         with suppress(OSError):
             sock.close()
 
+    def _start_worker(self, name, target, *args) -> bool:
+        def run():
+            try:
+                target(*args)
+            finally:
+                with self._lock:
+                    self._workers.discard(threading.current_thread())
+
+        with self._lock:
+            if self._closed.is_set():
+                return False
+            thread = threading.Thread(target=run, name=name, daemon=True)
+            self._workers.add(thread)
+            try:
+                thread.start()
+            except RuntimeError:
+                self._workers.discard(thread)
+                return False
+            return True
+
     def _accept_loop(self) -> None:
         while not self._closed.is_set():
             try:
@@ -140,81 +145,93 @@ class TlsRtspProxy:
                 continue
             except OSError:
                 break
-            if self._track(client):
-                threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
+            if self._track(client) and not self._start_worker("rtsp-client", self._handle_client, client):
+                self._release(client)
+
+    def _connect(self) -> ssl.SSLSocket:
+        ctx = self._make_ssl_ctx()
+        deadline = time.monotonic() + 15
+        addresses = resolve_stream(self.endpoint.host, self.endpoint.port, self._closed, deadline)
+        for family, kind, proto, _, address in addresses:
+            timeout = remaining(deadline, 15)
+            if self._closed.is_set() or not timeout:
+                break
+            try:
+                raw = socket.socket(family, kind, proto)
+            except OSError:
+                continue
+            if not self._track(raw):
+                break
+            try:
+                raw.settimeout(timeout)
+                raw.connect(address)
+                # Wrapping takes ownership of the descriptor. Swap it under
+                # the lock, but never hold the lock across a network wait.
+                with self._lock:
+                    if self._closed.is_set():
+                        break
+                    upstream = ctx.wrap_socket(raw, server_hostname=self.endpoint.host,
+                                               do_handshake_on_connect=False)
+                    self._connections.add(upstream)
+                return upstream
+            except OSError:
+                continue
+            finally:
+                self._release(raw)
+        raise ConnectionError("Upstream unavailable")
 
     def _handle_client(self, client: socket.socket) -> None:
         try:
-            with socket.create_connection((self.remote_host, self.remote_port), timeout=15) as raw:
-                if self._closed.is_set():
-                    return
-                upstream = self._make_ssl_ctx().wrap_socket(
-                    raw, server_hostname=self.remote_host, do_handshake_on_connect=False
-                )
-            if not self._track(upstream):
-                return
+            upstream = self._connect()
             try:
                 upstream.do_handshake()
                 self._forward(client, upstream)
             finally:
                 self._release(upstream)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             self._release(client)
 
     def _forward(self, client: socket.socket, upstream: ssl.SSLSocket) -> None:
+        downstream = threading.Lock()
+
         def up_to_down() -> None:
             try:
-                while True:
-                    chunk = upstream.recv(65536)
-                    if not chunk:
-                        break
-                    client.sendall(chunk)
-            except OSError:
+                # A local OPTIONS reply may only be inserted between complete
+                # interleaved frames, never in the middle of a split TCP read.
+                for chunk in messages(upstream):
+                    with downstream:
+                        client.sendall(chunk)
+            except (OSError, ValueError):
                 pass
             finally:
                 with suppress(OSError):
                     client.shutdown(socket.SHUT_RDWR)
 
-        threading.Thread(target=up_to_down, daemon=True).start()
-
-        buf = b""
-        while True:
-            data = client.recv(65536)
-            if not data:
-                break
-            buf += data
-            while buf:
-                if buf.startswith(b"$"):
-                    if len(buf) < 4:
-                        break
-                    flen = int.from_bytes(buf[2:4], "big")
-                    if len(buf) < 4 + flen:
-                        break
-                    upstream.sendall(buf[: 4 + flen])
-                    buf = buf[4 + flen :]
-                else:
-                    end = buf.find(b"\r\n\r\n")
-                    if end < 0:
-                        break
-                    hdr = buf[: end + 4]
-                    buf = buf[end + 4 :]
-                    if hdr.startswith(b"OPTIONS "):
-                        client.sendall(build_options_reply(hdr))
-                    else:
-                        upstream.sendall(
-                            rewrite_rtsp_header(hdr, self.local_authority, self.remote_authority)
-                        )
+        if not self._start_worker("rtsp-downstream", up_to_down):
+            return
+        for message in messages(client):
+            if message.startswith(b"OPTIONS "):
+                with downstream:
+                    client.sendall(build_options_reply(message))
+            elif message.startswith(b"$"):
+                upstream.sendall(message)
+            else:
+                upstream.sendall(self.endpoint.rewrite(message, self.local_authority))
 
     def close(self) -> None:
         self._closed.set()
         self._srv.close()
         with self._lock:
             pending = tuple(self._connections)
+            workers = tuple(self._workers)
         for sock in pending:
             self._release(sock)
-        self._listener.join(timeout=1.0)
+        deadline = time.monotonic() + 1.0
+        for worker in (self._listener, *workers):
+            if worker is not threading.current_thread():
+                worker.join(timeout=remaining(deadline, 1.0))
 
 
 def start_heartbeat_loop(state: dict, oid: str, stop_evt: threading.Event, interval: float = 20.0) -> threading.Thread:
@@ -267,15 +284,13 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
         else:
             with closing(proxy):
                 cmd = build_ffmpeg_cmd(ffmpeg, proxy.local_url, no_audio=no_audio)
-                if deadline is not None:
-                    # Only timed self-tests need positive evidence of bytes written.
-                    cmd[1:1] = ["-progress", "pipe:2", "-stats_period", "0.2", "-nostats"]
                 try:
                     code, reason, has_output = run_ffmpeg(cmd, out, stop, deadline)
                 except OSError as exc:
                     log(f"无法启动 FFmpeg ({type(exc).__name__})")
                     return 1
-                completed |= has_output
+                # An early failed attempt cannot make the rest of a timed check successful.
+                completed = has_output and reason == "deadline"
             if stop.is_set() or not remaining(deadline, 1.0):
                 break
             failures = 1 if time.monotonic() - attempt_start >= 20 else failures + 1
@@ -289,7 +304,7 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
         log(f"{reason}，{delay:g} 秒后重试")
         stop.wait(delay)
     if deadline is not None and not completed:
-        log("自测结束，未收到 FFmpeg 有效输出的进度记录")
+        log("自测结束，未能在截止时确认有效视频帧和输出字节")
         return 1
     return 0
 
