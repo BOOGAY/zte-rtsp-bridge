@@ -4,6 +4,9 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
+MAX_HEADER = 65536
+HEADER_END = b"\r\n\r\n"
+
 
 class Endpoint:
     """Replace the authority structurally and keep signed parameters out of the child command."""
@@ -69,11 +72,16 @@ def messages(client):
                     break
                 end = offset + 4 + int.from_bytes(buf[offset + 2:offset + 4], "big")
             else:
-                sep = buf.find(b"\r\n\r\n", offset)
-                if (len(buf) if sep < 0 else sep) - offset > 65536:
-                    raise ValueError("Oversize RTSP header")
+                sep = buf.find(HEADER_END, offset)
                 if sep < 0:
+                    # A split CRLF pair can extend past the header limit.
+                    excess = len(buf) - offset - MAX_HEADER
+                    if excess > 0 and not any(buf.endswith(HEADER_END[:n])
+                                              for n in range(excess, len(HEADER_END))):
+                        raise ValueError("Oversize RTSP header")
                     break
+                if sep - offset > MAX_HEADER:
+                    raise ValueError("Oversize RTSP header")
                 header = buf[offset:sep]
                 lengths = re.findall(rb"(?im)^Content-Length:[ \t]*([^\r\n]*)", header)
                 size = 0
@@ -84,7 +92,7 @@ def messages(client):
                     size = int(value)
                     if size > 1024 * 1024:
                         raise ValueError("Oversize RTSP body")
-                end = sep + 4 + size
+                end = sep + len(HEADER_END) + size
             if end > len(buf):
                 break
             yield bytes(buf[offset:end])

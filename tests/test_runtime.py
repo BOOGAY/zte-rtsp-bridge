@@ -81,6 +81,10 @@ class ProcessTests(unittest.TestCase):
         for line, expected in (
             ("[out#0/mpegts @ 0x123] Error writing trailer: Broken pipe", "output closed"),
             ("av_interleaved_write_frame(): No space left on device", "output full"),
+            ("[out#0/mpegts @ 0x123] Error closing file pipe:1: Disk quota exceeded", "output full"),
+            ("Error submitting a packet to the muxer: Input/output error", "output error"),
+            ("Error writing trailer of pipe:1: Input/output error", "output error"),
+            ("[in#0/rtsp @ 0x123] Error during demuxing: Input/output error", "stream error"),
             ("[in#0/rtsp @ 0x123] Error during demuxing: Broken pipe", "stream error"),
         ):
             with self.subTest(line=line), tempfile.TemporaryFile() as output:
@@ -101,6 +105,46 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(tracker.bytes_written, 900)
         tracker.feed(b"frame=12\n")
         self.assertEqual(tracker.frames, 12)
+
+    def test_progress_only_reported_during_termination_cannot_pass_a_deadline(self):
+        terminated = threading.Event()
+        proc = Mock()
+        proc.__enter__ = Mock(return_value=proc)
+        proc.__exit__ = Mock(return_value=False)
+        proc.returncode = -1
+        proc.poll.return_value = None
+        proc.terminate.side_effect = terminated.set
+
+        def drain_on_exit(size):
+            if not terminated.wait(2):
+                return b""
+            proc.stderr.read1.side_effect = None
+            proc.stderr.read1.return_value = b""
+            return b"frame=1\ntotal_size=188\n"
+
+        proc.stderr.read1.side_effect = drain_on_exit
+        with patch.object(runtime.subprocess, "Popen", return_value=proc):
+            result = runtime.run_ffmpeg([], None, threading.Event(), time.monotonic() - 1)
+        self.assertEqual(result, (-1, "deadline", False))
+
+    def test_video_duration_excludes_setup_and_progress_after_deadline(self):
+        tracker = runtime.VideoProgress(deadline=40.0)
+        with patch.object(runtime.time, "monotonic") as clock:
+            clock.return_value = 19
+            tracker.feed(b"frame=0\ntotal_size=188\n")
+            clock.return_value = 20
+            tracker.feed(b"frame=1\n")
+            clock.return_value = 39.99
+            tracker.feed(b"frame=2\n")
+            self.assertFalse(tracker.has_video(40, 20))
+            clock.return_value = 40
+            tracker.feed(b"frame=3\n")
+            self.assertTrue(tracker.has_video(40, 20))
+            clock.return_value = 41
+            tracker.feed(b"frame=4\ntotal_size=0\n")
+            self.assertTrue(tracker.has_video(40, 20))
+            self.assertEqual(tracker.frames, 3)
+            self.assertFalse(tracker.has_video(44, 20))
 
     def test_stuck_process_is_reaped_even_if_audio_bytes_continue(self):
         cmd = [sys.executable, "-c", (
@@ -224,7 +268,7 @@ class SessionTests(unittest.TestCase):
     @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
     def test_terminal_output_errors_do_not_request_another_stream(self, get, proxy):
         for reason, duration, expected in (("output closed", None, 0), ("output closed", 15, 1),
-                                            ("output full", None, 1)):
+                                            ("output full", None, 1), ("output error", None, 1)):
             with self.subTest(reason=reason, duration=duration):
                 get.reset_mock()
                 proxy.return_value.close.reset_mock()
@@ -244,11 +288,12 @@ class SessionTests(unittest.TestCase):
         stop = threading.Event()
         now = 10.0
         delays = []
-        def fail_or_stream(*args):
+        def fail_or_stream(*args, retry_reset_seconds=0):
             nonlocal now
             now += 31
-            ready = len(delays) == 3
-            return 1, "broken pipe" if ready else "video stalled", ready
+            # Each attempt takes 31s, but only the last sustains video for 20s.
+            duration = [0, 0.5, 19.9, 20][len(delays)]
+            return 1, "stream error", duration >= retry_reset_seconds
         def wait(seconds):
             delays.append(seconds)
             if len(delays) == 4:
@@ -256,8 +301,12 @@ class SessionTests(unittest.TestCase):
         with patch.object(bridge, "run_ffmpeg", side_effect=fail_or_stream), \
              patch.object(bridge.time, "monotonic", side_effect=lambda: now), \
              patch.object(stop, "wait", side_effect=wait), redirect_stderr(io.StringIO()):
-            self.assertEqual(bridge.stream({}, "oid", 2, "", None, stop, None), 0)
-        self.assertEqual(delays, [1, 2, 4, 1])
+            for deadline, rc in ((None, 0), (1000.0, 1)):
+                with self.subTest(deadline=deadline):
+                    stop.clear()
+                    delays.clear()
+                    self.assertEqual(bridge.stream({}, "oid", 2, "", None, stop, deadline), rc)
+                    self.assertEqual(delays, [1, 2, 4, 1])
 
     def test_backoff_is_bounded(self):
         self.assertEqual([runtime.retry_delay(n, setup=True) for n in range(1, 6)],
@@ -309,7 +358,7 @@ class SessionTests(unittest.TestCase):
     def test_timed_run_requires_progress(self, get, proxy):
         for evidence in (False, True):
             stop = threading.Event()
-            def end_session(cmd, *args):
+            def end_session(cmd, *args, **kwargs):
                 self.assertIn("-progress", cmd)
                 stop.set()
                 return -1, "deadline", evidence
@@ -329,7 +378,7 @@ class SessionTests(unittest.TestCase):
     @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
     def test_reaping_an_early_exit_after_deadline_does_not_count_as_success(self, get, proxy):
         clock = Mock(return_value=10.0)
-        def exit_while_reaping(*args):
+        def exit_while_reaping(*args, **kwargs):
             clock.return_value = 13.0
             return 1, "stream error", True
         with patch.object(bridge.time, "monotonic", clock), \

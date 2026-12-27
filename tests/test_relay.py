@@ -61,6 +61,18 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(messages(Wire([invalid])))
 
+    def test_header_limit_excludes_a_fragmented_terminator(self):
+        header = b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nX-Pad: ".ljust(65536, b"a")
+        terminator = b"\r\n\r\n"
+        frame = b"$\x02\x00\x03abc"
+        for i in range(1, 4):
+            with self.subTest(split=i):
+                for size in (65534, 65535, 65536):
+                    wire = Wire([frame + header[:42], header[42:size], terminator[:i], terminator[i:] + frame])
+                    self.assertEqual(list(messages(wire)), [frame, header[:size] + terminator, frame])
+                with self.assertRaises(ValueError):
+                    list(messages(Wire([header, b"X" + terminator[:i], terminator[i:]])))
+
 
 class RelayLifetimeTests(unittest.TestCase):
     def read_exact(self, connection, expected):

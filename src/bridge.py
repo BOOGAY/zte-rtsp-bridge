@@ -278,7 +278,6 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
         if output_closed(out):
             log("下游已关闭，停止取流")
             return 0 if deadline is None else 1
-        attempt_start = time.monotonic()
         try:
             result = zte.get_stream_token(state, oid=oid, quality=quality, timeout=timeout)
             if stop.is_set() or output_closed(out) or not remaining(deadline, 1.0):
@@ -293,7 +292,8 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
             with closing(proxy):
                 cmd = build_ffmpeg_cmd(ffmpeg, proxy.local_url, no_audio=no_audio)
                 try:
-                    code, reason, has_output = run_ffmpeg(cmd, out, stop, deadline)
+                    code, reason, video_ok = run_ffmpeg(
+                        cmd, out, stop, deadline, retry_reset_seconds=20)
                 except OSError as exc:
                     log(f"无法启动 FFmpeg ({type(exc).__name__})")
                     return 1
@@ -303,11 +303,14 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
                 if reason == "output full":
                     log("输出空间不足或已达文件大小上限，停止取流")
                     return 1
+                if reason == "output error":
+                    log("写入输出时发生 I/O 错误，停止取流")
+                    return 1
                 # An early failed attempt cannot make the rest of a timed check successful.
-                completed = has_output and reason == "deadline"
+                completed = video_ok and reason == "deadline"
             if stop.is_set() or not remaining(deadline, 1.0):
                 break
-            failures = 1 if has_output and time.monotonic() - attempt_start >= 20 else failures + 1
+            failures = 1 if video_ok else failures + 1
             delay = retry_delay(failures, setup=False)
             reason = f"FFmpeg 退出 rc={code} ({reason})"
         # A Windows timed wait can wake a fraction early. If the next attempt

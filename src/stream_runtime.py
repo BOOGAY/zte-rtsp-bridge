@@ -148,17 +148,25 @@ class VideoProgress:
 
     _write_error = re.compile(
         rb"^(?:\[[^\]\r\n]+\]\s*)?(?:av_interleaved_write_frame\(\)|"
-        rb"error submitting a packet to the muxer|error (?:writing trailer|closing file)(?: of pipe:1)?)"
-        rb":\s*(broken pipe|no space left on device|file too large)\s*$", re.I)
+        rb"error submitting a packet to the muxer|error (?:writing trailer|closing file)(?: (?:of )?pipe:1)?)"
+        rb":\s*(broken pipe|no space left on device|file too large|disk quota exceeded|input/output error)\s*$", re.I)
 
-    def __init__(self):
+    def __init__(self, deadline: float | None = None):
+        self.deadline = deadline
         self._line = b""
         self.frames = 0
         self.bytes_written = 0
+        self.first_video = None
         self.last_video = None
         self.output_error = None
 
+    def has_video(self, finished: float, min_video_seconds: float) -> bool:
+        return (self.bytes_written > 0 and self.first_video is not None and self.last_video is not None
+                and self.last_video - self.first_video >= min_video_seconds
+                and finished - self.last_video <= 3)
+
     def feed(self, data: bytes) -> None:
+        received = time.monotonic()
         lines = (self._line + data).split(b"\n")
         self._line = lines.pop()[-512:]
         for line in lines:
@@ -166,22 +174,29 @@ class VideoProgress:
             if not match:
                 error = self._write_error.fullmatch(line)
                 if error:
-                    self.output_error = "output closed" if error[1].lower() == b"broken pipe" else "output full"
+                    self.output_error = {b"broken pipe": "output closed",
+                                         b"input/output error": "output error"}.get(error[1].lower(), "output full")
+                continue
+            # FFmpeg may flush progress during termination. Still handle write
+            # errors above, but never use late frames or byte counts as evidence.
+            if self.deadline is not None and received > self.deadline:
                 continue
             name, value = match[1], int(match[2])
             if name == b"frame" and value > self.frames:
+                if self.first_video is None:
+                    self.first_video = received
                 self.frames = value
-                self.last_video = time.monotonic()
+                self.last_video = received
             elif name == b"total_size":
                 self.bytes_written = value
 
 
 def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
                deadline: float | None, *, startup_timeout: float = 30.0,
-               stall_timeout: float = 20.0) -> tuple[int, str, bool]:
-    """Forward stdout directly. Drain stderr even while waiting, keeping at most 4 KiB."""
+               stall_timeout: float = 20.0, retry_reset_seconds: float = 0.0) -> tuple[int, str, bool]:
+    """At deadline report recent output. On early exit require sustained video to reset backoff."""
     tail = bytearray()
-    progress = VideoProgress()
+    progress = VideoProgress(deadline)
     stalled = False
     timed_out = False
     disconnected = False
@@ -233,5 +248,6 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
             if signature in lower:
                 reason = signature.decode("ascii")
                 break
-        recent_video = progress.last_video is not None and finished - progress.last_video <= 3
-        return proc.returncode, "deadline" if timed_out else reason, recent_video and progress.bytes_written > 0
+        check_at = deadline if timed_out and deadline is not None else finished
+        video_ok = progress.has_video(check_at, 0.0 if timed_out else retry_reset_seconds)
+        return proc.returncode, "deadline" if timed_out else reason, video_ok
