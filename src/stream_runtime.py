@@ -5,18 +5,29 @@ from __future__ import annotations
 import os
 import re
 import socket
+import stat
 import subprocess
 import threading
 import time
 from typing import BinaryIO
 
 
-def watch_parent(stop: threading.Event, parent: int | None = None) -> threading.Thread:
-    """Ask the main loop to clean up when its launcher exits, including on Windows."""
+def watch_parent(stop: threading.Event, parent: int | None = None, *,
+                 output: BinaryIO | None = None, monitor_parent: bool = True) -> threading.Thread:
+    """Stop even during reconnect waits if the launcher or its pipe reader is gone."""
     if parent is None:
         parent = os.getppid()
 
+    def watch_pipe() -> None:
+        while output is not None and not stop.wait(0.5):
+            if output_closed(output):
+                stop.set()
+                return
+
     def watch() -> None:
+        if not monitor_parent:
+            watch_pipe()
+            return
         if os.name == "nt":
             # On Windows getppid() does not change when the parent exits.
             import _winapi
@@ -30,17 +41,20 @@ def watch_parent(stop: threading.Event, parent: int | None = None) -> threading.
                 # ERROR_INVALID_PARAMETER is returned for an already gone process.
                 if exc.winerror == 87:
                     stop.set()
+                else:
+                    watch_pipe()
                 return
             try:
                 while not stop.is_set():
-                    if _winapi.WaitForSingleObject(handle, 500) == _winapi.WAIT_OBJECT_0:
+                    if (_winapi.WaitForSingleObject(handle, 500) == _winapi.WAIT_OBJECT_0
+                            or output_closed(output)):
                         stop.set()
                         return
             finally:
                 _winapi.CloseHandle(handle)
         else:
             while not stop.wait(0.5):
-                if os.getppid() != parent:
+                if os.getppid() != parent or output_closed(output):
                     stop.set()
                     return
 
@@ -56,6 +70,36 @@ def remaining(deadline: float | None, limit: float) -> float:
 def retry_delay(failures: int, *, setup: bool) -> float:
     base = 5.0 if setup else 1.0
     return min(30.0, base * 2 ** min(5, max(0, failures - 1)))
+
+
+def output_closed(output: BinaryIO | None) -> bool:
+    """Detect a departed pipe reader without writing into the MPEG-TS stream."""
+    if output is None:
+        return False
+    try:
+        fd = output.fileno()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+
+            # Anonymous stdout pipes use a single named-pipe server instance.
+            # The read handle belongs to that server. A duplicate keeps it alive.
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            count = wintypes.DWORD()
+            ok = ctypes.windll.kernel32.GetNamedPipeHandleStateW(
+                handle, None, ctypes.byref(count), None, None, None, 0)
+            return bool(ok) and count.value == 0
+        import select
+
+        poll = select.poll()
+        poll.register(fd, select.POLLERR | select.POLLHUP)
+        return any(flags & (select.POLLERR | select.POLLHUP) for _, flags in poll.poll(0))
+    except (AttributeError, OSError, TypeError, ValueError):
+        # Some launchers do not expose a queryable pipe. Fall back to FFmpeg.
+        return False
 
 
 # A system resolver cannot be cancelled portably. Do not keep connection
@@ -102,18 +146,27 @@ def terminate_and_reap(proc: subprocess.Popen, grace: float = 2.0) -> None:
 class VideoProgress:
     """Decode FFmpeg progress records mixed with bounded diagnostic output."""
 
+    _write_error = re.compile(
+        rb"^(?:\[[^\]\r\n]+\]\s*)?(?:av_interleaved_write_frame\(\)|"
+        rb"error submitting a packet to the muxer|error (?:writing trailer|closing file)(?: of pipe:1)?)"
+        rb":\s*(broken pipe|no space left on device|file too large)\s*$", re.I)
+
     def __init__(self):
         self._line = b""
         self.frames = 0
         self.bytes_written = 0
         self.last_video = None
+        self.output_error = None
 
     def feed(self, data: bytes) -> None:
         lines = (self._line + data).split(b"\n")
-        self._line = lines.pop()[-128:]
+        self._line = lines.pop()[-512:]
         for line in lines:
             match = re.fullmatch(rb"(frame|total_size)=\s*(\d{1,20})\s*", line)
             if not match:
+                error = self._write_error.fullmatch(line)
+                if error:
+                    self.output_error = "output closed" if error[1].lower() == b"broken pipe" else "output full"
                 continue
             name, value = match[1], int(match[2])
             if name == b"frame" and value > self.frames:
@@ -131,6 +184,7 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
     progress = VideoProgress()
     stalled = False
     timed_out = False
+    disconnected = False
 
     def drain(pipe: BinaryIO) -> None:
         while chunk := pipe.read1(16384):
@@ -144,6 +198,9 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
             started = time.monotonic()
             reader.start()
             while not stop.is_set():
+                if output_closed(output):
+                    disconnected = True
+                    break
                 timeout = remaining(deadline, 0.25)
                 if not timeout:
                     timed_out = proc.poll() is None
@@ -163,6 +220,10 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
             terminate_and_reap(proc)
             if reader.ident is not None:
                 reader.join()
+        if disconnected or output_closed(output):
+            return proc.returncode, "output closed", False
+        if progress.output_error:
+            return proc.returncode, progress.output_error, False
         if stalled:
             return proc.returncode, "video stalled", False
         # FFmpeg error text can contain an entire signed URL. Return a category only.

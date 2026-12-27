@@ -102,9 +102,10 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -fr
 - `config/`、`deploy/`：go2rtc 配置模板与 Windows / Linux / macOS 启动脚本。
 - `docs/`：[实现说明](docs/PIPELINE.md) 与 [会话与环境指南](docs/SETUP.md)。
 - `tests/`：运行 `uv run --with requests --with imageio-ffmpeg python -m unittest discover -s tests -v`。
-  测试使用合成视频和模拟接口，不访问摄像头。省略 imageio-ffmpeg 时跳过真实编解码测试。
+  测试使用合成视频和模拟接口，不访问摄像头。省略 imageio-ffmpeg 时跳过真实编解码测试。安装 OpenSSL 命令行工具后，还会在本机回环地址上使用临时证书，验证启用证书校验时的握手成功与拒绝、分段 RTP 转发和 144 帧视频解码。测试配置不改变线上连接的验证选项。
 
-连续短时失败会逐步延长重试间隔，最长 30 秒。一次持续运行 20 秒后，重试间隔恢复到初始值。
+连接连续失败时会逐步延长重试间隔，最长 30 秒。单次取流持续至少 20 秒且退出前仍有视频输出时，重试间隔恢复到初始值。仅等待连接或首帧不会重置间隔。
+常驻模式检测到下游管道读端关闭时会结束取流并发出停播请求。限时自测中途失去读端，或 FFmpeg 报告输出空间不足时，程序以非零状态退出。上游断流仍会重试。
 常驻模式等待首帧最多 30 秒。视频帧数连续 20 秒未增加会回收进程并重连，即使音频仍在输出。
 限时自测要求 FFmpeg 运行至截止时刻，已输出非零字节且最近 3 秒内有新视频帧。启动及探测也占用时间，网络较慢时可将 `--seconds` 延长到 15。自测成功只代表转封装进度，实际画面还需解码确认。
 FFmpeg 的标准输出仅保留视频流，错误输出持续读取并只记录类别。自测时长约束取流和重试，退出还需等待子进程回收和最后一次停播请求。
@@ -162,5 +163,5 @@ Optional: you can also expose Mi Home / Lockin smart peephole cameras (tested wi
 
 ## Tests & license
 
-Run offline tests including the synthetic FFmpeg round trip with `uv run --with requests --with imageio-ffmpeg python -m unittest discover -s tests -v`.
+Run offline tests including the synthetic FFmpeg round trip with `uv run --with requests --with imageio-ffmpeg python -m unittest discover -s tests -v`. The loopback TLS tests use the OpenSSL CLI to generate temporary certificates. They exercise certificate checks with verification enabled in the test proxy. A closed output pipe ends continuous streaming, while upstream disconnects trigger a retry. A timed check fails if the consumer disconnects early.
 Licensed under [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).

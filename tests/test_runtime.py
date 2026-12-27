@@ -2,6 +2,7 @@
 
 import io
 import importlib.util
+import os
 import socket
 import subprocess
 import sys
@@ -20,6 +21,74 @@ import stream_runtime as runtime
 
 
 class ProcessTests(unittest.TestCase):
+    def test_pipe_checks_do_not_add_bytes_and_wait_for_the_last_reader(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(write_fd, "wb", buffering=0) as output:
+            with os.fdopen(read_fd, "rb", buffering=0) as consumer:
+                with os.fdopen(os.dup(read_fd), "rb"):
+                    self.assertFalse(runtime.output_closed(output))
+                self.assertFalse(runtime.output_closed(output))
+                output.write(b"mpegts")
+                self.assertEqual(consumer.read(6), b"mpegts")
+            self.assertTrue(runtime.output_closed(output))
+
+    def test_consumer_disconnect_interrupts_retry_while_launcher_is_alive(self):
+        read_fd, write_fd = os.pipe()
+        stop = threading.Event()
+        with os.fdopen(write_fd, "wb") as output:
+            with os.fdopen(read_fd, "rb"):
+                watcher = runtime.watch_parent(stop, output=output)
+                self.assertFalse(stop.is_set())
+            try:
+                self.assertTrue(stop.wait(3))
+            finally:
+                stop.set()
+                watcher.join(2)
+            self.assertFalse(watcher.is_alive())
+
+    @unittest.skipUnless(os.name == "nt", "Windows process handles")
+    def test_inaccessible_launcher_does_not_disable_pipe_checks(self):
+        read_fd, write_fd = os.pipe()
+        stop = threading.Event()
+        error = PermissionError()
+        error.winerror = 5
+        with os.fdopen(write_fd, "wb") as output, patch("_winapi.OpenProcess", side_effect=error):
+            with os.fdopen(read_fd, "rb"):
+                watcher = runtime.watch_parent(stop, output=output)
+            try:
+                self.assertTrue(stop.wait(3))
+            finally:
+                stop.set()
+                watcher.join(2)
+        self.assertFalse(watcher.is_alive())
+
+    @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
+    def test_real_consumer_disappears_without_signalling_the_launcher(self):
+        from imageio_ffmpeg import get_ffmpeg_exe
+
+        cmd = [get_ffmpeg_exe(), "-loglevel", "error", "-progress", "pipe:2",
+               "-nostats", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+               "-frames:v", "100", "-c:v", "mpeg2video", "-f", "mpegts", "pipe:1"]
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        with os.fdopen(write_fd, "wb") as output:
+            code, reason, ok = runtime.run_ffmpeg(cmd, output, threading.Event(), time.monotonic() + 10)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(reason, "output closed")
+        self.assertFalse(ok)
+
+    def test_output_error_survives_a_large_diagnostic_tail_but_input_errors_are_retryable(self):
+        for line, expected in (
+            ("[out#0/mpegts @ 0x123] Error writing trailer: Broken pipe", "output closed"),
+            ("av_interleaved_write_frame(): No space left on device", "output full"),
+            ("[in#0/rtsp @ 0x123] Error during demuxing: Broken pipe", "stream error"),
+        ):
+            with self.subTest(line=line), tempfile.TemporaryFile() as output:
+                script = ("import sys; print(" + repr(line) + ",file=sys.stderr);"
+                          "print('private'*800,file=sys.stderr); sys.exit(1)")
+                result = runtime.run_ffmpeg([sys.executable, "-c", script], output, threading.Event(), None)
+                self.assertEqual(result, (1, expected, False))
+
     def test_progress_tracks_advancing_video_not_bytes_or_identical_frames(self):
         tracker = runtime.VideoProgress()
         tracker.feed(b"total_size=200\nfra")
@@ -120,6 +189,76 @@ class ProcessTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    @patch.object(bridge, "TlsRtspProxy")
+    def test_disconnected_consumer_cancels_between_fetch_and_proxy(self, proxy):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as consumer, os.fdopen(write_fd, "wb") as output:
+            def fetch(*args, **kwargs):
+                consumer.close()
+                return {"reqserver": "test"}
+            with patch.object(bridge.zte, "get_stream_token", side_effect=fetch), \
+                 redirect_stderr(io.StringIO()):
+                rc = bridge.stream({}, "oid", 2, "", output, threading.Event(), time.monotonic() + 8)
+            self.assertEqual(rc, 1)
+            proxy.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
+    def test_timed_main_stops_during_reconnect_wait_when_consumer_disappears(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as consumer, os.fdopen(write_fd, "wb") as output:
+            def unavailable(*args, **kwargs):
+                consumer.close()
+                raise TimeoutError()
+            with patch.object(bridge.zte, "load_state", return_value={"oid": "test"}), \
+                 patch.object(bridge.zte, "get_stream_token", side_effect=unavailable) as fetch, \
+                 patch.object(bridge.zte, "send_heartbeat") as heartbeat, \
+                 patch.object(bridge.sys, "stdout", Mock(buffer=output)), redirect_stderr(io.StringIO()):
+                start = time.monotonic()
+                rc = bridge.main(["--seconds", "8"])
+                self.assertLess(time.monotonic() - start, 4)
+            self.assertEqual(rc, 1)
+            fetch.assert_called_once()
+            self.assertTrue(heartbeat.call_args.kwargs.get("stop"))
+
+    @patch.object(bridge, "TlsRtspProxy")
+    @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
+    def test_terminal_output_errors_do_not_request_another_stream(self, get, proxy):
+        for reason, duration, expected in (("output closed", None, 0), ("output closed", 15, 1),
+                                            ("output full", None, 1)):
+            with self.subTest(reason=reason, duration=duration):
+                get.reset_mock()
+                proxy.return_value.close.reset_mock()
+                stop = threading.Event()
+                deadline = time.monotonic() + duration if duration else None
+                with patch.object(bridge, "run_ffmpeg", return_value=(1, reason, False)), \
+                     patch.object(stop, "wait", side_effect=AssertionError("unexpected reconnect")), \
+                     redirect_stderr(io.StringIO()):
+                    rc = bridge.stream({}, "oid", 2, "", None, stop, deadline)
+                self.assertEqual(rc, expected)
+                get.assert_called_once()
+                proxy.return_value.close.assert_called_once()
+
+    @patch.object(bridge, "TlsRtspProxy")
+    @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
+    def test_slow_startup_failures_increase_backoff_until_video_works(self, get, proxy):
+        stop = threading.Event()
+        now = 10.0
+        delays = []
+        def fail_or_stream(*args):
+            nonlocal now
+            now += 31
+            ready = len(delays) == 3
+            return 1, "broken pipe" if ready else "video stalled", ready
+        def wait(seconds):
+            delays.append(seconds)
+            if len(delays) == 4:
+                stop.set()
+        with patch.object(bridge, "run_ffmpeg", side_effect=fail_or_stream), \
+             patch.object(bridge.time, "monotonic", side_effect=lambda: now), \
+             patch.object(stop, "wait", side_effect=wait), redirect_stderr(io.StringIO()):
+            self.assertEqual(bridge.stream({}, "oid", 2, "", None, stop, None), 0)
+        self.assertEqual(delays, [1, 2, 4, 1])
+
     def test_backoff_is_bounded(self):
         self.assertEqual([runtime.retry_delay(n, setup=True) for n in range(1, 6)],
                          [5, 10, 20, 30, 30])
@@ -222,10 +361,12 @@ class SessionTests(unittest.TestCase):
 
         with patch.object(bridge.zte, "send_heartbeat", side_effect=notify):
             worker = bridge.start_heartbeat_loop({}, "oid", stop, 0.01)
-            self.assertTrue(sent.wait(1))
-            stop.set()
-            release.set()
-            worker.join(timeout=2)
+            try:
+                self.assertTrue(sent.wait(1))
+            finally:
+                stop.set()
+                release.set()
+                worker.join(timeout=2)
         self.assertFalse(worker.is_alive())
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[0]["first"])

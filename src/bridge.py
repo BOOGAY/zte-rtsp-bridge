@@ -39,7 +39,9 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import zte_client as zte  # noqa: E402
-from stream_runtime import remaining, resolve_stream, retry_delay, run_ffmpeg, watch_parent  # noqa: E402
+from stream_runtime import (  # noqa: E402
+    output_closed, remaining, resolve_stream, retry_delay, run_ffmpeg, watch_parent,
+)
 
 from rtsp_protocol import Endpoint, build_options_reply, messages, rewrite_rtsp_header  # noqa: E402,F401
 
@@ -270,10 +272,13 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
     failures = 0
     completed = False
     while not stop.is_set() and (timeout := remaining(deadline, 15.0)) > 0:
+        if output_closed(out):
+            log("下游已关闭，停止取流")
+            return 0 if deadline is None else 1
         attempt_start = time.monotonic()
         try:
             result = zte.get_stream_token(state, oid=oid, quality=quality, timeout=timeout)
-            if stop.is_set() or not remaining(deadline, 1.0):
+            if stop.is_set() or output_closed(out) or not remaining(deadline, 1.0):
                 break
             proxy = TlsRtspProxy(result["reqserver"])
         except Exception as exc:
@@ -289,11 +294,17 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
                 except OSError as exc:
                     log(f"无法启动 FFmpeg ({type(exc).__name__})")
                     return 1
+                if reason == "output closed":
+                    log("下游已关闭，停止取流")
+                    return 0 if deadline is None else 1
+                if reason == "output full":
+                    log("输出空间不足或已达文件大小上限，停止取流")
+                    return 1
                 # An early failed attempt cannot make the rest of a timed check successful.
                 completed = has_output and reason == "deadline"
             if stop.is_set() or not remaining(deadline, 1.0):
                 break
-            failures = 1 if time.monotonic() - attempt_start >= 20 else failures + 1
+            failures = 1 if has_output and time.monotonic() - attempt_start >= 20 else failures + 1
             delay = retry_delay(failures, setup=False)
             reason = f"FFmpeg 退出 rc={code} ({reason})"
         # A Windows timed wait can wake a fraction early. If the next attempt
@@ -330,7 +341,10 @@ def main(argv: list[str] | None = None) -> int:
     deadline = time.monotonic() + args.seconds if args.seconds else None
 
     stop = threading.Event()
-    monitor = watch_parent(stop, LAUNCHER_PID) if deadline is None else None
+    if output_closed(out):
+        log("下游已关闭，未启动取流")
+        return 0 if deadline is None else 1
+    monitor = watch_parent(stop, LAUNCHER_PID, output=out, monitor_parent=deadline is None)
     heartbeat = start_heartbeat_loop(state, oid, stop)
     try:
         return stream(state, oid, quality, ffmpeg, out, stop, deadline, no_audio=args.no_audio)
@@ -339,8 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         stop.set()
         heartbeat.join(timeout=9.0)
-        if monitor:
-            monitor.join(timeout=1.0)
+        monitor.join(timeout=1.0)
         log("桥接结束")
 
 
