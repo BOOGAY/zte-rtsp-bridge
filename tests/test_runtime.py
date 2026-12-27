@@ -93,6 +93,47 @@ class ProcessTests(unittest.TestCase):
                 result = runtime.run_ffmpeg([sys.executable, "-c", script], output, threading.Event(), None)
                 self.assertEqual(result, (1, expected, False))
 
+    def test_terminal_output_error_interrupts_a_process_still_reporting_frames(self):
+        script = """
+import sys, time
+print("Error writing trailer: No space left on device", file=sys.stderr, flush=True)
+for i in range(60):
+    print("frame=" + str(i + 1), file=sys.stderr, flush=True)
+    time.sleep(.05)
+sys.stdout.buffer.write(b"continued")
+"""
+        with tempfile.TemporaryFile() as output:
+            code, reason, ok = runtime.run_ffmpeg([sys.executable, "-c", script], output, threading.Event(), None)
+            self.assertEqual(reason, "output full")
+            self.assertFalse(ok)
+            self.assertNotEqual(code, 0)
+            output.seek(0)
+            self.assertEqual(output.read(), b"")
+
+    def test_unterminated_final_diagnostic_is_handled_without_inventing_progress(self):
+        for line, reason in (
+            ("av_interleaved_write_frame(): No space left on device", "output full"),
+            ("Error writing trailer: Input/output error", "output error"),
+            ("[in#0] Error during demuxing: Input/output error", "stream error"),
+            ("frame=3", "stream error"),
+        ):
+            with self.subTest(line=line), tempfile.TemporaryFile() as output:
+                script = "import sys; sys.stderr.write('total_size=188\\n' + " + repr(line) + "); sys.exit(1)"
+                result = runtime.run_ffmpeg([sys.executable, "-c", script], output, threading.Event(), None)
+                self.assertEqual(result, (1, reason, False))
+
+    def test_preserves_the_initial_write_failure_during_shutdown(self):
+        tracker = runtime.VideoProgress()
+        tracker.feed(b"av_interleaved_write_frame(): No space left on device\nError closing file pipe:1: Broken pipe\n")
+        self.assertEqual(tracker.output_error, "output full")
+
+    def test_long_partial_lines_cannot_turn_a_suffix_into_progress(self):
+        tracker = runtime.VideoProgress()
+        tracker.feed(b"ignored" * 90 + b"frame=42".ljust(512))
+        tracker.feed(b"\ntotal_size=188\n")
+        self.assertEqual(tracker.frames, 0)
+        self.assertEqual(tracker.bytes_written, 188)
+
     def test_progress_tracks_advancing_video_not_bytes_or_identical_frames(self):
         tracker = runtime.VideoProgress()
         tracker.feed(b"total_size=200\nfra")

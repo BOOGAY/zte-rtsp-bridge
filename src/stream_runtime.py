@@ -153,7 +153,7 @@ class VideoProgress:
 
     def __init__(self, deadline: float | None = None):
         self.deadline = deadline
-        self._line = b""
+        self._line: bytes | None = b""
         self.frames = 0
         self.bytes_written = 0
         self.first_video = None
@@ -165,17 +165,38 @@ class VideoProgress:
                 and self.last_video - self.first_video >= min_video_seconds
                 and finished - self.last_video <= 3)
 
+    def _record_error(self, line: bytes) -> None:
+        if self.output_error is not None:
+            return
+        error = self._write_error.fullmatch(line)
+        if error:
+            self.output_error = {b"broken pipe": "output closed",
+                                 b"input/output error": "output error"}.get(error[1].lower(), "output full")
+
+    def finish(self) -> None:
+        # An unterminated diagnostic can still identify a failed output. A
+        # partial frame count is not a complete FFmpeg progress record.
+        if self._line:
+            self._record_error(self._line)
+        self._line = b""
+
     def feed(self, data: bytes) -> None:
         received = time.monotonic()
+        if self._line is None:
+            _, separator, data = data.partition(b"\n")
+            if not separator:
+                return
+            self._line = b""
         lines = (self._line + data).split(b"\n")
-        self._line = lines.pop()[-512:]
+        partial = lines.pop()
+        # Never interpret the tail of an oversized line as a new record.
+        self._line = partial if len(partial) <= 512 else None
         for line in lines:
+            if len(line) > 512:
+                continue
             match = re.fullmatch(rb"(frame|total_size)=\s*(\d{1,20})\s*", line)
             if not match:
-                error = self._write_error.fullmatch(line)
-                if error:
-                    self.output_error = {b"broken pipe": "output closed",
-                                         b"input/output error": "output error"}.get(error[1].lower(), "output full")
+                self._record_error(line)
                 continue
             # FFmpeg may flush progress during termination. Still handle write
             # errors above, but never use late frames or byte counts as evidence.
@@ -206,13 +227,14 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
             tail.extend(chunk)
             progress.feed(chunk)
             del tail[:-4096]
+        progress.finish()
 
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE) as proc:
         reader = threading.Thread(target=drain, args=(proc.stderr,), name="ffmpeg-stderr", daemon=True)
         try:
             started = time.monotonic()
             reader.start()
-            while not stop.is_set():
+            while not stop.is_set() and progress.output_error is None:
                 if output_closed(output):
                     disconnected = True
                     break
