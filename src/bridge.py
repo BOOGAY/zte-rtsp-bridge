@@ -16,7 +16,8 @@
   uv run src/bridge.py                      # 输出主码流（SC50 实测 2880x1620 HEVC + AAC）到 stdout
   uv run src/bridge.py --sub                # 输出子码流（SC50 实测 1280x720 HEVC + AAC）
   uv run src/bridge.py --oid <OID>          # 指定设备 oid（多设备场景）
-  uv run src/bridge.py --seconds 8          # 自测：只拉 8 秒
+  uv run src/bridge.py --seconds 8 --discard         # 自测 8 秒，不保存
+  uv run src/bridge.py --seconds 8 --output test.ts  # 写入新文件
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import ssl
 import sys
 import threading
 import time
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 from pathlib import Path
 
 LAUNCHER_PID = os.getppid()
@@ -264,10 +265,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--quality", type=int, default=None, help="显式指定 quality（2=3K主码流, 1=720p子码流）")
     parser.add_argument("--no-audio", action="store_true", help="只请求和转发视频，不建立音频轨道")
     parser.add_argument("--seconds", type=float, default=0, help="只拉 N 秒用于自测；0 表示常驻")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--output", type=Path, help="限时自测直接写入新的 MPEG-TS 文件，不覆盖已有文件")
+    destination.add_argument("--discard", action="store_true", help="限时自测时丢弃音视频，不保存或写到终端")
     parser.add_argument("--state", type=Path, default=zte.STATE_FILE, help="会话文件路径（默认 src/state.json）")
     args = parser.parse_args(argv)
     if not math.isfinite(args.seconds) or args.seconds < 0:
         parser.exit(2, "--seconds 必须为非负有限数\n")
+    if (args.output is not None or args.discard) and not args.seconds:
+        parser.exit(2, "--output 或 --discard 仅适用于 --seconds 大于零的限时自测\n")
     return args
 
 
@@ -343,9 +349,36 @@ def main(argv: list[str] | None = None) -> int:
 
     quality = args.quality if args.quality is not None else (1 if args.sub else 2)
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    out = sys.stdout.buffer
-    deadline = time.monotonic() + args.seconds if args.seconds else None
+    try:
+        if args.output is not None:
+            destination = open(args.output, "xb", buffering=0, opener=lambda path, flags: os.open(path, flags, 0o600))
+        elif args.discard:
+            destination = open(os.devnull, "wb", buffering=0)
+        else:
+            destination = nullcontext(sys.stdout.buffer)
+    except FileExistsError:
+        log("输出文件已存在，请换一个新文件名")
+        return 1
+    except (OSError, ValueError):
+        log("无法打开输出，请检查目录和写入权限")
+        return 1
 
+    with destination as out:
+        result = run_session(state, oid, quality, ffmpeg, out, args)
+        if result == 0 and args.output is not None:
+            try:
+                os.fsync(out.fileno())
+                if os.fstat(out.fileno()).st_size < 188:
+                    log("自测文件不足一个 MPEG-TS 包，请检查输出")
+                    return 1
+            except OSError:
+                log("无法确认自测文件已写入，请检查存储空间和设备状态")
+                return 1
+        return result
+
+
+def run_session(state, oid, quality, ffmpeg, out, args) -> int:
+    deadline = time.monotonic() + args.seconds if args.seconds else None
     stop = threading.Event()
     if output_closed(out):
         log("下游已关闭，未启动取流")

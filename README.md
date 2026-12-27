@@ -57,9 +57,15 @@ uv run src/zte_client.py --check
 ### 2. 自测直连取流
 
 ```bash
-# 抓取 8 秒 3K 主码流 MPEG-TS（可加 --sub 测试 720p 子码流）
-uv run src/bridge.py --seconds 8 > test.ts
+# 自测 8 秒，不保存音视频。可加 --sub 测试 720p 子码流
+uv run src/bridge.py --seconds 8 --discard
+
+# 需要检查实际画面时，直接创建 MPEG-TS 文件
+uv run src/bridge.py --seconds 8 --output test.ts
+ffmpeg -v error -i test.ts -map 0:v:0 -frames:v 1 -f null -
 ```
+
+两种选项只能在限时自测时选用其中一个。省略两者仍输出到标准输出，供 go2rtc 等程序接收。用 `--output` 可避免终端重定向改变二进制内容。文件名已存在时不会覆盖，也不会启动取流。自测失败可能留下空文件或部分录像，请妥善保管并按需清理。重复测试时换用新文件名。
 
 ### 3. 启动带认证的 RTSP 服务
 
@@ -151,8 +157,8 @@ Requires [uv](https://docs.astral.sh/uv/) and [go2rtc](https://github.com/AlexxI
 uv run src/zte_client.py --setup
 uv run src/zte_client.py --check
 
-# 2. Optional 8-second MPEG-TS check
-uv run src/bridge.py --seconds 8 > test.ts
+# 2. Optional 8-second check without recording
+uv run src/bridge.py --seconds 8 --discard
 
 # 3. Start go2rtc (Windows: deploy\start.bat or deploy\start.ps1; Linux/macOS: deploy/start.sh)
 deploy\start.bat
@@ -162,6 +168,8 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<PASSWORD>@127.0.0.1:8554/cam1" -fram
 ```
 
 Use `--state <path>` with setup, check or bridge to select a session file. Setup keeps blank fields unchanged, checks for concurrent edits and replaces the file only after syncing the new data. The check validates the returned address without displaying device IDs, signed URLs or response bodies. Use the timed bridge check to verify actual video.
+
+For a timed capture, replace `--discard` with `--output test.ts`. This creates a new binary file and refuses to overwrite an existing one. Failed checks can leave a partial recording. Without either option the bridge still streams to stdout.
 
 Optional: you can also expose Mi Home / Lockin smart peephole cameras (tested with **Loock CatX `loock.cateye.v07`** at **1080p HEVC + G.711 A-law audio**) in the same `go2rtc` instance via `Add -> Xiaomi` on `http://127.0.0.1:1984/add.html` — set `model=loock.cateye.v06` to reuse the compatible `cs2` protocol, allow UDP inbound for `go2rtc.exe`, and use on-demand viewing to preserve battery.
 
