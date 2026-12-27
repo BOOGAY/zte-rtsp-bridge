@@ -60,14 +60,36 @@ class CliParser(argparse.ArgumentParser):
         self.exit(2, "命令行参数无效，请运行 --help 检查参数名和类型。\n")
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise StateError("会话文件含重复字段，请先检查原文件。")
+    return result
+
+
+def _encode_state(data: dict) -> bytes:
+    try:
+        return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    except (ValueError, TypeError, RecursionError):
+        raise StateError("会话内容无法保存为 UTF-8 JSON，请检查数值和字符。") from None
+
+
 def _decode_state(raw: bytes) -> dict:
     try:
-        data = json.loads(raw.decode("utf-8-sig"))
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_fields)
+    except StateError:
+        raise
     except (ValueError, RecursionError):
         raise StateError("会话文件不是有效的 UTF-8 JSON，请先检查原文件。") from None
     if not isinstance(data, dict):
         raise StateError("会话文件应为 JSON 对象，请先检查原文件。")
+    # Check extension data too, before setup prompts or rewrites the file.
+    _encode_state(data)
     return data
+
+
+def _valid_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not any(c in value for c in "\r\n\0")
 
 
 def _validate_state(data: dict) -> None:
@@ -79,7 +101,7 @@ def _validate_state(data: dict) -> None:
             continue
         if key in ("uid", "oid", "clientid") and type(value) is int and value > 0:
             continue
-        if not isinstance(value, str) or not value.strip() or any(c in value for c in "\r\n\0"):
+        if not _valid_text(value):
             raise StateError(f"会话字段 {key} 缺失或格式无效，请通过 --setup 检查。")
 
 
@@ -110,7 +132,7 @@ def save_state(state: dict, path: Path = STATE_FILE) -> None:
 
 def _save_checked(state: dict, path: Path, original: bytes | None) -> None:
     _validate_state(state)
-    payload = (json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    payload = _encode_state(state)
     # Never truncate the working session. A sibling temporary file also keeps
     # os.replace on the same filesystem and uses private permissions on POSIX.
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".zte-state-", suffix=".tmp",
@@ -256,6 +278,9 @@ def interactive_setup(path: Path = STATE_FILE) -> None:
         "clientid": clientid,
         "oid": oid,
     }
+    agent = existing.get("user_agent")
+    if agent not in ("", None) and not _valid_text(agent):
+        state["user_agent"] = input("user_agent 格式无效，请重新输入（留空保留原值）: ").strip() or agent
     _save_checked(state, path, original)
     print("会话已保存。")
 

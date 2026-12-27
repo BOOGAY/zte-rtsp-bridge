@@ -398,6 +398,44 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(bridge.stream({}, "oid", 2, "", None, event, None), 0)
         proxy.assert_not_called()
 
+    def test_cancelled_before_heartbeat_does_not_send_a_lone_stop(self):
+        stop = threading.Event()
+        stop.set()
+        with patch.object(bridge.zte, "send_heartbeat") as notify:
+            worker = bridge.start_heartbeat_loop({}, "oid", stop)
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            notify.assert_not_called()
+
+    def test_interrupt_or_failure_while_starting_heartbeat_stops_monitor(self):
+        for failure, expected in [(KeyboardInterrupt(), 130), (RuntimeError("private-value"), 1)]:
+            with self.subTest(expected=expected), \
+                 patch.object(bridge, "watch_parent") as monitor, \
+                 patch.object(bridge, "start_heartbeat_loop", side_effect=failure), \
+                 patch.object(bridge, "stream") as stream, redirect_stderr(io.StringIO()) as log:
+                try:
+                    rc = bridge.run_session({}, "oid", 2, "", None, bridge.parse_args([]))
+                except (KeyboardInterrupt, RuntimeError):
+                    self.fail("startup exception escaped the session boundary")
+                self.assertEqual(rc, expected)
+                self.assertTrue(monitor.call_args.args[0].is_set())
+                monitor.return_value.join.assert_called_once()
+                stream.assert_not_called()
+                self.assertNotIn("private-value", log.getvalue())
+
+    def test_parent_already_gone_skips_startup_and_reaps_monitor(self):
+        monitor = Mock()
+        def cancelled(stop, *args, **kwargs):
+            stop.set()
+            return monitor
+        with patch.object(bridge, "watch_parent", side_effect=cancelled), \
+             patch.object(bridge, "start_heartbeat_loop") as heartbeat, \
+             patch.object(bridge, "stream") as stream, redirect_stderr(io.StringIO()):
+            self.assertEqual(bridge.run_session({}, "oid", 2, "", None, bridge.parse_args([])), 0)
+            heartbeat.assert_not_called()
+            stream.assert_not_called()
+            monitor.join.assert_called_once()
+
     def test_in_flight_heartbeat_finishes_before_stop(self):
         calls = []
         sent, release, stop = threading.Event(), threading.Event(), threading.Event()

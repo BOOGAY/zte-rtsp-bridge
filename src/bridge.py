@@ -242,16 +242,17 @@ class TlsRtspProxy:
 
 def start_heartbeat_loop(state: dict, oid: str, stop_evt: threading.Event, interval: float = 20.0) -> threading.Thread:
     def loop() -> None:
+        first = True
         try:
-            first = True
             while not stop_evt.is_set():
                 zte.send_heartbeat(state, oid, first=first, timeout=5.0)
                 first = False
                 if stop_evt.wait(interval):
                     break
         finally:
-            # Keep stop ordered after the last in-flight heartbeat.
-            zte.send_heartbeat(state, oid, stop=True, timeout=3.0)
+            # Do not send a lone stop if the parent left before our first heartbeat.
+            if not first:
+                zte.send_heartbeat(state, oid, stop=True, timeout=3.0)
 
     t = threading.Thread(target=loop, name="bridge-heartbeat", daemon=True)
     t.start()
@@ -383,16 +384,25 @@ def run_session(state, oid, quality, ffmpeg, out, args) -> int:
     if output_closed(out):
         log("下游已关闭，未启动取流")
         return 0 if deadline is None else 1
-    monitor = watch_parent(stop, LAUNCHER_PID, output=out, monitor_parent=deadline is None)
-    heartbeat = start_heartbeat_loop(state, oid, stop)
+    monitor = heartbeat = None
     try:
+        try:
+            monitor = watch_parent(stop, LAUNCHER_PID, output=out, monitor_parent=deadline is None)
+            if stop.is_set():
+                return 0 if deadline is None else 1
+            heartbeat = start_heartbeat_loop(state, oid, stop)
+        except (RuntimeError, OSError) as exc:
+            log(f"无法启动桥接监控或心跳 ({type(exc).__name__})")
+            return 1
         return stream(state, oid, quality, ffmpeg, out, stop, deadline, no_audio=args.no_audio)
     except KeyboardInterrupt:
         return 130
     finally:
         stop.set()
-        heartbeat.join(timeout=9.0)
-        monitor.join(timeout=1.0)
+        if heartbeat is not None:
+            heartbeat.join(timeout=9.0)
+        if monitor is not None:
+            monitor.join(timeout=1.0)
         log("桥接结束")
 
 

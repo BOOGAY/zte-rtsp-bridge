@@ -89,7 +89,34 @@ class SessionIOTests(unittest.TestCase):
             zte.interactive_setup(self.path)
         self.assertNotIn("private-", "".join(prompts))
         self.assertNotIn("123", "".join(prompts))
+        self.assertEqual(len(prompts), 4, "valid optional fields need no extra prompts")
         self.assertEqual(zte.load_state(self.path)["user_agent"], "custom")
+
+    def test_setup_can_repair_an_invalid_optional_agent_without_losing_extensions(self):
+        state = {**self.state, "user_agent": 7, "extra": {"备注": "保留"}}
+        self.path.write_text(json.dumps(state), encoding="utf-8")
+        def supply(prompt):
+            return "valid" if "user_agent" in prompt else ""
+        with patch.object(zte.getpass, "getpass", return_value=""), \
+             patch("builtins.input", side_effect=supply), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(zte.main(["--setup", "--state", str(self.path)]), 0)
+        saved = zte.load_state(self.path)
+        self.assertEqual(saved["user_agent"], "valid")
+        self.assertEqual(saved["extra"], state["extra"])
+
+    def test_ambiguous_or_unserializable_configuration_is_rejected_before_prompt(self):
+        for fragment in (b'"uid":456', b'"extra":{"private-field":1,"private-field":2}',
+                         b'"extra":NaN', b'"extra":1e999', b'"extra":"\\ud800"'):
+            raw = self.original.rstrip()[:-1] + b"," + fragment + b"}"
+            self.path.write_bytes(raw)
+            with self.subTest(fragment=fragment), patch.object(zte.getpass, "getpass", return_value="") as prompt, \
+                 patch("builtins.input", return_value=""), redirect_stdout(io.StringIO()), \
+                 redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(zte.main(["--setup", "--state", str(self.path)]), 1)
+                prompt.assert_not_called()
+                self.assertNotIn("private-", err.getvalue())
+                self.assertEqual(self.path.read_bytes(), raw)
 
     def test_setup_preserves_a_damaged_file(self):
         for broken in [b"null", b"{", b"\xff"]:
