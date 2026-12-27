@@ -61,9 +61,12 @@ def build_ffmpeg_cmd(ffmpeg_exe: str, rtsp_url: str, *, no_audio: bool = False) 
         "-nostats",
         "-rtsp_transport",
         "tcp",
-        "-i",
-        rtsp_url,
     ]
+    # Output-only -an does not stop the RTSP demuxer from requesting an
+    # advertised audio track. A failed audio SETUP can then block video too.
+    if no_audio:
+        cmd += ["-allowed_media_types", "video"]
+    cmd += ["-i", rtsp_url]
     if no_audio:
         cmd += ["-an"]
     cmd += ["-c", "copy", "-f", "mpegts", "pipe:1"]
@@ -259,7 +262,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--oid", default=None, help="设备 oid（省略则使用 src/state.json 默认 oid）")
     parser.add_argument("--sub", action="store_true", help="拉子码流（quality=1，实测 1280x720）")
     parser.add_argument("--quality", type=int, default=None, help="显式指定 quality（2=3K主码流, 1=720p子码流）")
-    parser.add_argument("--no-audio", action="store_true", help="仅转发视频，去掉 AAC 音轨")
+    parser.add_argument("--no-audio", action="store_true", help="只请求和转发视频，不建立音频轨道")
     parser.add_argument("--seconds", type=float, default=0, help="只拉 N 秒用于自测；0 表示常驻")
     parser.add_argument("--state", type=Path, default=zte.STATE_FILE, help="会话文件路径（默认 src/state.json）")
     args = parser.parse_args(argv)

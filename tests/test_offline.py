@@ -114,9 +114,13 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("copy", cmd)
         self.assertIn("mpegts", cmd)
         self.assertNotIn("-an", cmd)
+        self.assertNotIn("-allowed_media_types", cmd)
 
         cmd_no_audio = bridge.build_ffmpeg_cmd("ffmpeg.exe", "rtsp://127.0.0.1:9000/a.sdp", no_audio=True)
         self.assertIn("-an", cmd_no_audio)
+        pos = cmd_no_audio.index("-allowed_media_types")
+        self.assertEqual(cmd_no_audio[pos + 1], "video")
+        self.assertLess(pos, cmd_no_audio.index("-i"))
 
     def test_example_yaml_has_no_hardcoded_secrets(self):
         text = (ROOT / "config" / "go2rtc.example.yaml").read_text(encoding="utf-8")
