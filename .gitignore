@@ -1,5 +1,6 @@
 # 会话、RTSP 密码、日志、抓包记录、测试产物与第三方二进制：含敏感信息或本地产物
 src/state.json
+.zte-state-*.tmp
 src/cam.json
 config/go2rtc.yaml
 rtsp_pass.txt

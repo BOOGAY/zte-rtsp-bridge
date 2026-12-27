@@ -18,10 +18,16 @@ import getpass
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import requests
+
+if __package__:
+    from .rtsp_protocol import Endpoint
+else:
+    from rtsp_protocol import Endpoint
 
 HERE = Path(__file__).resolve().parent
 STATE_FILE = HERE / "state.json"
@@ -39,26 +45,83 @@ def build_headers(access_token: str, user_agent: str = DEFAULT_UA) -> dict[str, 
     }
 
 
-def load_state(path: Path = STATE_FILE) -> dict:
-    if not path.exists():
-        raise FileNotFoundError(
-            f"未找到会话文件 {path}；请先运行 `uv run src/zte_client.py --setup` 配置。"
-        )
-    data = json.loads(path.read_text(encoding="utf-8"))
-    for key in ("access_token", "uid", "clientid"):
-        if not data.get(key):
-            raise ValueError(f"会话文件缺少必要字段: {key}")
+class StateError(ValueError):
+    """A configuration diagnostic that never includes a field value."""
+
+
+class StreamError(RuntimeError):
+    """A safe diagnostic for a failed cloud request."""
+
+
+class CliParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse may include arbitrary values (including a mistyped --oid).
+        self.print_usage(sys.stderr)
+        self.exit(2, "命令行参数无效，请运行 --help 检查参数名和类型。\n")
+
+
+def _decode_state(raw: bytes) -> dict:
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise StateError("会话文件不是有效的 UTF-8 JSON，请先检查原文件。") from None
+    if not isinstance(data, dict):
+        raise StateError("会话文件应为 JSON 对象，请先检查原文件。")
     return data
 
 
+def _validate_state(data: dict) -> None:
+    if not isinstance(data, dict):
+        raise StateError("会话配置应为 JSON 对象。")
+    for key in ("access_token", "uid", "clientid", "oid", "host", "user_agent"):
+        value = data.get(key)
+        if key in ("host", "oid", "user_agent") and value in ("", None):
+            continue
+        if key in ("uid", "oid", "clientid") and type(value) is int and value > 0:
+            continue
+        if not isinstance(value, str) or not value.strip() or any(c in value for c in "\r\n\0"):
+            raise StateError(f"会话字段 {key} 缺失或格式无效，请通过 --setup 检查。")
+
+
+def load_state(path: Path = STATE_FILE) -> dict:
+    data = _decode_state(path.read_bytes())
+    _validate_state(data)
+    return data
+
+
+def state_error_message(exc: Exception) -> str:
+    if isinstance(exc, StateError):
+        return str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return "未找到会话文件或其目录，请检查 --state 并使用 --setup 配置。"
+    return "无法读写会话文件，请检查文件权限和磁盘空间。"
+
+
+def _current_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def save_state(state: dict, path: Path = STATE_FILE) -> None:
-    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
-    if os.name == "posix":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-    else:
-        path.write_text(payload, encoding="utf-8")
+    _save_checked(state, path, _current_bytes(path))
+
+
+def _save_checked(state: dict, path: Path, original: bytes | None) -> None:
+    _validate_state(state)
+    payload = (json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    # Never truncate the working session. A sibling temporary file also keeps
+    # os.replace on the same filesystem and uses private permissions on POSIX.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".zte-state-", suffix=".tmp",
+                                     delete=True, delete_on_close=False) as tmp:
+        tmp.write(payload)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp.close()
+        if path.is_symlink() or _current_bytes(path) != original:
+            raise StateError("会话文件是链接或已被其他程序修改，未覆盖。请检查后重试。")
+        os.replace(tmp.name, path)
 
 
 def get_stream_token(
@@ -93,19 +156,35 @@ def get_stream_token(
         "quality": str(quality),
     }
     client = session or requests
-    r = client.get(
-        f"{host}/api/appgw/v1/api/v3/get-stream-token",
-        params=params,
-        headers=build_headers(token, state.get("user_agent") or DEFAULT_UA),
-        timeout=timeout,
-    )
-    r.raise_for_status()
-    data = r.json()
-    if data.get("status") != "ok":
-        raise RuntimeError(f"get-stream-token 失败: {data}")
-    result = data.get("result") or {}
-    if not result.get("reqserver"):
-        raise RuntimeError(f"get-stream-token 未返回 reqserver: {data}")
+    try:
+        r = client.get(
+            f"{host}/api/appgw/v1/api/v3/get-stream-token",
+            params=params,
+            headers=build_headers(token, state.get("user_agent") or DEFAULT_UA),
+            timeout=timeout,
+        )
+        r.raise_for_status()
+    except requests.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else None
+        detail = f" (HTTP {code})" if type(code) is int and 100 <= code <= 599 else ""
+        raise StreamError("云端拒绝了取流请求" + detail) from None
+    except requests.Timeout:
+        raise StreamError("取流请求超时，请检查网络。") from None
+    except (requests.RequestException, ValueError):
+        raise StreamError("无法连接取流服务，请检查网络及会话配置。") from None
+    try:
+        data = r.json()
+    except (ValueError, RecursionError):
+        raise StreamError("云端响应不是有效的 JSON。") from None
+    if not isinstance(data, dict) or data.get("status") != "ok":
+        raise StreamError("云端取流请求未成功，请检查会话及设备状态。")
+    result = data.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("reqserver"), str):
+        raise StreamError("云端未返回取流地址。")
+    try:
+        Endpoint(result["reqserver"])
+    except ValueError:
+        raise StreamError("云端取流地址格式无效。") from None
     return result
 
 
@@ -159,52 +238,57 @@ def send_heartbeat(
 
 
 def interactive_setup(path: Path = STATE_FILE) -> None:
-    print("配置中兴智慧生活云端会话（将写入 src/state.json，不要提交该文件）：")
-    existing = {}
-    if path.exists():
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+    original = _current_bytes(path)
+    existing = _decode_state(original) if original is not None else {}
+    print("配置中兴智慧生活云端会话。留空保留已有值，不要提交会话文件。")
 
     access_token = getpass.getpass("access_token（输入时不回显，留空保留原值）: ").strip() or existing.get("access_token", "")
-    uid = input(f"uid [{existing.get('uid', '')}]: ").strip() or existing.get("uid", "")
-    clientid = input(f"clientid [{existing.get('clientid', '')}]: ").strip() or existing.get("clientid", "")
-    oid = input(f"默认设备 oid [{existing.get('oid', '')}]: ").strip() or existing.get("oid", "")
-    host = input(f"API Host [{existing.get('host', DEFAULT_HOST)}]: ").strip() or existing.get("host", DEFAULT_HOST)
+    uid = input("uid: ").strip() or existing.get("uid", "")
+    clientid = input("clientid: ").strip() or existing.get("clientid", "")
+    oid = input("默认设备 oid: ").strip() or existing.get("oid", "")
+    host = input("API Host（首次留空使用默认服务）: ").strip() or existing.get("host", DEFAULT_HOST)
 
     state = {
+        **existing,
         "host": host,
         "access_token": access_token,
         "uid": uid,
         "clientid": clientid,
         "oid": oid,
     }
-    save_state(state, path)
-    print(f"已保存会话至 {path}")
+    _save_checked(state, path, original)
+    print("会话已保存。")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="中兴智慧生活云端会话管理")
-    parser.add_argument("--setup", action="store_true", help="交互配置并保存 src/state.json")
-    parser.add_argument("--check", action="store_true", help="验证会话并测试获取流地址")
+    parser = CliParser(description="中兴智慧生活云端会话管理", allow_abbrev=False)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--setup", action="store_true", help="交互配置并保存会话")
+    action.add_argument("--check", action="store_true", help="验证会话并测试获取流地址")
+    parser.add_argument("--state", type=Path, default=STATE_FILE, help="会话文件路径（默认 src/state.json）")
     parser.add_argument("--oid", default=None, help="指定设备 oid（覆盖 state.json 默认值）")
     parser.add_argument("--sub", action="store_true", help="测试子码流（quality=1）")
     args = parser.parse_args(argv)
 
-    if args.setup:
-        interactive_setup()
-        return 0
-
-    state = load_state()
-    if args.check or not args.setup:
-        quality = 1 if args.sub else 2
-        res = get_stream_token(state, oid=args.oid, quality=quality)
-        url = res["reqserver"]
-        redacted = url.split("crypt=")[0] + "crypt=***" if "crypt=" in url else url
-        print(f"OK: oid={res.get('oid')} stream={res.get('stream')} encryptmode={res.get('encryptmode')}")
-        print(f"URL: {redacted}")
-        return 0
+    try:
+        if args.setup:
+            interactive_setup(args.state)
+            return 0
+        state = load_state(args.state)
+        if not (args.oid or state.get("oid")):
+            raise StateError("会话中没有默认设备，请用 --oid 指定设备。")
+        get_stream_token(state, oid=args.oid, quality=1 if args.sub else 2)
+    except (KeyboardInterrupt, EOFError):
+        print("操作已取消。", file=sys.stderr)
+        return 130
+    except StreamError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(state_error_message(exc), file=sys.stderr)
+        return 1
+    stream = "子码流" if args.sub else "主码流"
+    print(f"OK: {stream}地址已获取并通过格式检查，未拉取音视频。")
     return 0
 
 

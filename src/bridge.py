@@ -253,7 +253,7 @@ def start_heartbeat_loop(state: dict, oid: str, stop_evt: threading.Event, inter
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="小兴看看云端纯 Python 实时流 → MPEG-TS (stdout)")
+    parser = zte.CliParser(description="小兴看看云端纯 Python 实时流 → MPEG-TS (stdout)", allow_abbrev=False)
     parser.add_argument("--oid", default=None, help="设备 oid（省略则使用 src/state.json 默认 oid）")
     parser.add_argument("--sub", action="store_true", help="拉子码流（quality=1，实测 1280x720）")
     parser.add_argument("--quality", type=int, default=None, help="显式指定 quality（2=3K主码流, 1=720p子码流）")
@@ -262,7 +262,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--state", type=Path, default=zte.STATE_FILE, help="会话文件路径（默认 src/state.json）")
     args = parser.parse_args(argv)
     if not math.isfinite(args.seconds) or args.seconds < 0:
-        parser.error("--seconds 必须为非负有限数")
+        parser.exit(2, "--seconds 必须为非负有限数\n")
     return args
 
 
@@ -314,7 +314,11 @@ def main(argv: list[str] | None = None) -> int:
 
     import imageio_ffmpeg
 
-    state = zte.load_state(args.state)
+    try:
+        state = zte.load_state(args.state)
+    except (OSError, ValueError) as exc:
+        log(zte.state_error_message(exc))
+        return 1
     oid = args.oid or state.get("oid")
     if not oid:
         log("缺少设备 oid，请传 --oid 或先在 src/state.json 配置默认 oid")

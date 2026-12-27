@@ -48,6 +48,10 @@ uv run src/zte_client.py --setup
 uv run src/zte_client.py --check
 ```
 
+自检只验证云端能否返回格式正确的地址，不播放音视频，也不打印设备编号、临时地址或服务器响应正文。要确认实际出帧，请进行下一步自测。
+
+如需使用其他会话文件，可在配置、自检和桥接命令中指定 `--state <路径>`。配置时留空保留原值。保存前会检查字段与原文件是否变化，将新内容写入同目录临时文件并同步到磁盘，最后再替换。遇到损坏的原文件或符号链接时会停止，请先检查文件。
+
 ### 2. 自测直连取流
 
 ```bash
@@ -151,6 +155,8 @@ deploy\start.bat
 # 4. Verify RTSP playback
 ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<PASSWORD>@127.0.0.1:8554/cam1" -frames:v 1 main.jpg
 ```
+
+Use `--state <path>` with setup, check or bridge to select a session file. Setup keeps blank fields unchanged, checks for concurrent edits and replaces the file only after syncing the new data. The check validates the returned address without displaying device IDs, signed URLs or response bodies. Use the timed bridge check to verify actual video.
 
 Optional: you can also expose Mi Home / Lockin smart peephole cameras (tested with **Loock CatX `loock.cateye.v07`** at **1080p HEVC + G.711 A-law audio**) in the same `go2rtc` instance via `Add -> Xiaomi` on `http://127.0.0.1:1984/add.html` — set `model=loock.cateye.v06` to reuse the compatible `cs2` protocol, allow UDP inbound for `go2rtc.exe`, and use on-demand viewing to preserve battery.
 
