@@ -37,11 +37,13 @@ uv run src/zte_client.py --check
 deploy\start.bat
 
 # 3. 或 Windows 后台脱离运行
-powershell -ExecutionPolicy Bypass -File deploy\start.ps1
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File deploy\start.ps1
 
 # 4. 或 Linux / macOS / NAS
 bash deploy/start.sh
 ```
+
+安装目录和 uv 路径都不能含空白字符。Windows 首次使用请先运行前台脚本设置密码。Bash 启动前可在项目根目录创建仅自己可读的 `rtsp_pass.txt`，写入一行非空密码。已有 `rtsp.env` 时会优先执行该文件，请确保来源可信。
 
 ## 4. 接入 NAS / NVR / Home Assistant / Frigate
 

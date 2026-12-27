@@ -4,6 +4,7 @@ src/state.json
 src/cam.json
 config/go2rtc.yaml
 rtsp_pass.txt
+.rtsp-pass-*.tmp
 rtsp.env
 logs/
 bin/

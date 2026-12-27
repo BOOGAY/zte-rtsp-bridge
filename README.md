@@ -67,9 +67,11 @@ uv run src/bridge.py --seconds 8 > test.ts
 - **Windows（后台）**：`powershell -NoProfile -ExecutionPolicy RemoteSigned -File deploy\start.ps1`
 - **Linux / macOS / NAS**：`bash deploy/start.sh`
 
-Windows 两个入口都只启动本目录的 go2rtc，不会关闭其他进程。本目录已有实例时会提示退出。
+Windows 两个入口都只启动本目录的 go2rtc，不会关闭其他进程。本目录已有实例或正在设置初始密码时，重复启动会提示退出。
 重启前请核对进程路径和 PID，手动停止对应实例。若端口被其他服务占用，请检查配置和 `logs/go2rtc_err.log`。
-安装目录和 uv 可执行文件路径不能包含空白。前台首次输入密码时不会回显，保存在本机 `rtsp_pass.txt`。
+安装目录和 uv 可执行文件路径不能包含空白。密码应为单行非空文本。Windows 前台首次输入密码时不会回显，保存在本机 `rtsp_pass.txt`。输入期间若其他程序已创建该文件，本次启动会停止并保留该文件。
+
+在 Bash 下，启动脚本会优先加载本地 `rtsp.env`（只使用自己信任的 Shell 脚本）。没有该文件时，依次使用 `rtsp_pass.txt`、环境变量 `RTSP_PASS`。请限制密码文件的读取权限。
 
 ### 4. 验证 RTSP 画面
 
