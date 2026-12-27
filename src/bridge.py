@@ -261,7 +261,7 @@ def start_heartbeat_loop(state: dict, oid: str, stop_evt: threading.Event, inter
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = zte.CliParser(description="小兴看看云端纯 Python 实时流 → MPEG-TS (stdout)", allow_abbrev=False)
-    parser.add_argument("--oid", default=None, help="设备 oid（省略则使用 src/state.json 默认 oid）")
+    parser.add_argument("--oid", type=zte.device_argument, help="设备 oid（省略则使用 src/state.json 默认 oid）")
     parser.add_argument("--sub", action="store_true", help="拉子码流（quality=1，实测 1280x720）")
     parser.add_argument("--quality", type=int, default=None, help="显式指定 quality（2=3K主码流, 1=720p子码流）")
     parser.add_argument("--no-audio", action="store_true", help="只请求和转发视频，不建立音频轨道")
@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         log(zte.state_error_message(exc))
         return 1
-    oid = args.oid or state.get("oid")
+    oid = state.get("oid") if args.oid is None else args.oid
     if not oid:
         log("缺少设备 oid，请传 --oid 或先在 src/state.json 配置默认 oid")
         return 1
@@ -356,7 +356,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.discard:
             destination = open(os.devnull, "wb", buffering=0)
         else:
-            destination = nullcontext(sys.stdout.buffer)
+            binary = getattr(sys.stdout, "buffer", None)
+            if binary is None or binary.isatty():
+                log("请将二进制流接到管道。限时自测请使用 --seconds 8 --discard 或 --seconds 8 --output test.ts")
+                return 2
+            destination = nullcontext(binary)
     except FileExistsError:
         log("输出文件已存在，请换一个新文件名")
         return 1

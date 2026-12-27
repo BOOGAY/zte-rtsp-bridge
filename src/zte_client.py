@@ -92,6 +92,12 @@ def _valid_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and not any(c in value for c in "\r\n\0")
 
 
+def device_argument(value: str) -> str:
+    if not _valid_text(value):
+        raise argparse.ArgumentTypeError("设备 oid 不可为空或包含换行")
+    return value.strip()
+
+
 def _validate_state(data: dict) -> None:
     if not isinstance(data, dict):
         raise StateError("会话配置应为 JSON 对象。")
@@ -160,8 +166,8 @@ def get_stream_token(
     quality: 2（或 0）= 主码流（实测 SC50 为 2880x1620 HEVC + AAC）；
              1 = 子码流（实测 SC50 为 1280x720 HEVC + AAC）。
     """
-    target_oid = oid or state.get("oid")
-    if not target_oid:
+    target_oid = state.get("oid") if oid is None else oid
+    if not target_oid or (isinstance(target_oid, str) and not _valid_text(target_oid)):
         raise ValueError("未指定设备 oid（请传 --oid 或在 state.json 中设置默认 oid）")
 
     host = (state.get("host") or DEFAULT_HOST).rstrip("/")
@@ -291,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     action.add_argument("--setup", action="store_true", help="交互配置并保存会话")
     action.add_argument("--check", action="store_true", help="验证会话并测试获取流地址")
     parser.add_argument("--state", type=Path, default=STATE_FILE, help="会话文件路径（默认 src/state.json）")
-    parser.add_argument("--oid", default=None, help="指定设备 oid（覆盖 state.json 默认值）")
+    parser.add_argument("--oid", type=device_argument, help="指定设备 oid（覆盖 state.json 默认值）")
     parser.add_argument("--sub", action="store_true", help="测试子码流（quality=1）")
     args = parser.parse_args(argv)
 

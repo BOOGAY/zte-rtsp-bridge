@@ -66,6 +66,20 @@ class SessionIOTests(unittest.TestCase):
         self.assertEqual(zte.load_state(self.path), newer)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    def test_empty_explicit_device_cannot_silently_select_the_default(self):
+        for command in (bridge.main, zte.main):
+            for value in ("", "  ", "\t", "private-id\nother"):
+                with self.subTest(command=command.__module__, value=value), \
+                     patch.object(zte, "load_state", return_value={"oid": "default"}) as load, \
+                     patch.object(zte, "get_stream_token") as fetch, patch.object(bridge, "run_session", return_value=0), \
+                     redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        command(["--oid", value])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertNotIn("private-id", err.getvalue())
+                    load.assert_not_called()
+                    fetch.assert_not_called()
+
     def test_argument_errors_do_not_echo_values(self):
         for command in (bridge.main, zte.main):
             with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as caught:

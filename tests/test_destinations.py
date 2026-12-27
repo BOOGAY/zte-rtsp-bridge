@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -17,6 +17,33 @@ import bridge
 
 
 class DestinationTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
+    def test_terminal_and_text_only_stdout_never_receive_transport_streams(self):
+        terminal = Mock(buffer=Mock(isatty=Mock(return_value=True)))
+        terminal.isatty.return_value = True
+        for output in (terminal, io.StringIO(), None):
+            for argv in ([], ["--seconds", "1"]):
+                with self.subTest(argv=argv, output=type(output).__name__), \
+                     patch.object(bridge.zte, "load_state", return_value={"oid": "default"}), \
+                     patch.object(bridge, "run_session", return_value=0) as run, \
+                     patch.object(bridge.sys, "stdout", output), redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bridge.main(argv), 2)
+                    run.assert_not_called()
+                    self.assertIn("--discard", err.getvalue())
+                    self.assertIn("--output", err.getvalue())
+
+    @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
+    def test_normal_pipe_uses_the_selected_device_or_default_when_omitted(self):
+        with tempfile.TemporaryFile() as output, \
+             patch.object(bridge.zte, "load_state", return_value={"oid": "default"}), \
+             patch.object(bridge, "run_session", return_value=0) as run, \
+             patch.object(bridge.sys, "stdout", Mock(buffer=output)):
+            for argv, expected in (([], "default"), (["--oid", "second"], "second")):
+                self.assertEqual(bridge.main(argv), 0)
+                self.assertEqual(run.call_args.args[1], expected)
+                self.assertIs(run.call_args.args[4], output)
+                self.assertFalse(output.closed)
+
     def test_timed_destinations_are_exclusive_and_cannot_replace_live_stdout(self):
         for args in (["--output", "sample.ts"], ["--discard"],
                      ["--seconds", "0", "--output", "sample.ts"],
