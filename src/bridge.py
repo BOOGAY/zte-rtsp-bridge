@@ -32,11 +32,13 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 
 LAUNCHER_PID = os.getppid()
+HEARTBEAT_JOIN_TIMEOUT = 9.0
 _stdout_media = ContextVar("stdout_media", default=True)
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -304,19 +306,24 @@ class TlsRtspProxy:
                 worker.join(timeout=remaining(deadline, 1.0))
 
 
-def start_heartbeat_loop(state: dict, oid: str, stop_evt: threading.Event, interval: float = 20.0) -> threading.Thread:
+def start_heartbeat_loop(state: dict, oid: str, stop_evt: threading.Event, interval: float = 20.0,
+                         *, stop_timeout: Callable[[], float] | None = None) -> threading.Thread:
     def loop() -> None:
         first = True
         try:
             while not stop_evt.is_set():
-                zte.send_heartbeat(state, oid, first=first, timeout=5.0)
+                zte.send_heartbeat(state, oid, first=first, timeout=5.0, headers_only=True)
                 first = False
                 if stop_evt.wait(interval):
                     break
         finally:
-            # Do not send a lone stop if the parent left before our first heartbeat.
             if not first:
-                zte.send_heartbeat(state, oid, stop=True, timeout=3.0)
+                # A new viewer may already be connected when a stalled pulse returns.
+                budget = 3.0 if stop_timeout is None else stop_timeout()
+                if budget >= 0.1:
+                    zte.send_heartbeat(state, oid, stop=True, timeout=budget, headers_only=True)
+                elif budget > 0:
+                    log("心跳剩余时间不足，跳过停播通知")
 
     t = threading.Thread(target=loop, name="bridge-heartbeat", daemon=True)
     t.start()
@@ -508,12 +515,19 @@ def run_session(state, oid, quality, ffmpeg, out, args) -> int:
         log("下游已关闭，未启动取流")
         return 0 if deadline is None else 1
     monitor = heartbeat = None
+    join_by = None
+
+    def stop_timeout() -> float:
+        # Requests applies the timeout to connect and read separately. Reserve
+        # time for both phases. The outer join still limits DNS/header stalls.
+        return remaining(join_by, 6.0) / 2
+
     try:
         try:
             monitor = watch_parent(stop, LAUNCHER_PID, output=out, monitor_parent=deadline is None)
             if stop.is_set():
                 return 0 if deadline is None else 1
-            heartbeat = start_heartbeat_loop(state, oid, stop)
+            heartbeat = start_heartbeat_loop(state, oid, stop, stop_timeout=stop_timeout)
         except (RuntimeError, OSError) as exc:
             log(f"无法启动桥接监控或心跳 ({type(exc).__name__})")
             return 1
@@ -521,9 +535,12 @@ def run_session(state, oid, quality, ffmpeg, out, args) -> int:
     except KeyboardInterrupt:
         return 130
     finally:
+        join_by = time.monotonic() + HEARTBEAT_JOIN_TIMEOUT
         stop.set()
         if heartbeat is not None:
-            heartbeat.join(timeout=9.0)
+            heartbeat.join(timeout=remaining(join_by, HEARTBEAT_JOIN_TIMEOUT))
+            if heartbeat.is_alive():
+                log("等待心跳线程退出超时，无法确认停播通知")
         if monitor is not None:
             monitor.join(timeout=1.0)
         log("桥接结束")

@@ -787,6 +787,107 @@ bridge.log('after session')
         self.assertTrue(calls[0]["first"])
         self.assertTrue(calls[1]["stop"])
 
+    def test_session_does_not_queue_a_late_stop_after_heartbeat_join_timeout(self):
+        sent, release = threading.Event(), threading.Event()
+        threads, calls = [], []
+
+        def blocked(*args, **kwargs):
+            calls.append(kwargs)
+            threads.append(threading.current_thread())
+            sent.set()
+            release.wait(3)
+
+        def end(*args, **kwargs):
+            self.assertTrue(sent.wait(1))
+            return 0
+
+        with patch.object(bridge.zte, "send_heartbeat", side_effect=blocked), \
+             patch.object(bridge, "watch_parent", return_value=None), \
+             patch.object(bridge, "stream", side_effect=end), \
+             patch.object(bridge, "HEARTBEAT_JOIN_TIMEOUT", 0.03, create=True), \
+             redirect_stderr(io.StringIO()) as log:
+            try:
+                self.assertEqual(bridge.run_session({}, "oid", 2, "", None, bridge.parse_args([])), 0)
+            finally:
+                release.set()
+                for worker in list(threads):
+                    worker.join(2)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["first"])
+        self.assertIn("心跳", log.getvalue())
+        self.assertIn("超时", log.getvalue())
+
+    def test_heartbeat_does_not_begin_a_stop_with_a_nearly_spent_join_budget(self):
+        sent = threading.Event()
+        calls = []
+        stop = None
+
+        def notify(*args, **kwargs):
+            calls.append(kwargs)
+            sent.set()
+            stop.wait(2)
+
+        def monitor(event, *args, **kwargs):
+            nonlocal stop
+            stop = event
+
+        def end(*args, **kwargs):
+            self.assertTrue(sent.wait(1))
+            return 0
+
+        with patch.object(bridge.zte, "send_heartbeat", side_effect=notify), \
+             patch.object(bridge, "watch_parent", side_effect=monitor), \
+             patch.object(bridge, "stream", side_effect=end), \
+             patch.object(bridge, "HEARTBEAT_JOIN_TIMEOUT", 0.08), \
+             redirect_stderr(io.StringIO()):
+            self.assertEqual(bridge.run_session({}, "oid", 2, "", None, bridge.parse_args([])), 0)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["first"])
+
+    def test_background_stop_does_not_post_again_after_a_redirect(self):
+        requests = bridge.zte.requests
+        state = {"uid": "fake", "clientid": "fake", "access_token": "fake", "host": "https://camera.invalid"}
+        for status in (307, 308):
+            with self.subTest(status=status), requests.Session() as session:
+                session.trust_env = False
+                urls = []
+
+                def respond(request, **kwargs):
+                    urls.append(request.url)
+                    response = requests.Response()
+                    response.request = request
+                    response.url = request.url
+                    response.status_code = status if len(urls) == 1 else 200
+                    response.headers["Location"] = "/late"
+                    response._content = b'{"status":"ok"}'
+                    response._content_consumed = True
+                    return response
+
+                with patch.object(session.get_adapter("https://"), "send", side_effect=respond):
+                    result = bridge.zte.send_heartbeat(state, "fake", stop=True, session=session, headers_only=True)
+                self.assertEqual(len(urls), 1)
+                self.assertFalse(result)
+
+    def test_heartbeat_loop_releases_the_response_without_waiting_for_json(self):
+        stop = threading.Event()
+        response = Mock(status_code=200)
+        response.json.side_effect = AssertionError("heartbeat loop must not read the response body")
+
+        def post(*args, **kwargs):
+            stop.set()
+            return response
+
+        state = {"uid": "fake", "clientid": "fake", "access_token": "fake"}
+        with patch.object(bridge.zte.requests, "post", side_effect=post) as send:
+            worker = bridge.start_heartbeat_loop(state, "synthetic", stop)
+            worker.join(timeout=2)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(call.kwargs.get("stream") for call in send.call_args_list))
+        self.assertEqual(response.close.call_count, 2)
+        response.json.assert_not_called()
+
     def test_reject_invalid_deadlines(self):
         for value in ("-1", "nan", "inf"):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):

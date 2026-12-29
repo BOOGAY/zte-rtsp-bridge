@@ -224,8 +224,9 @@ def send_heartbeat(
     stop: bool = False,
     timeout: float = 10.0,
     session: requests.Session | None = None,
+    headers_only: bool = False,
 ) -> bool:
-    """发送流控心跳（streaming-notify-heartbeat）或停播通知（streaming-notify-stop）。"""
+    """Send a heartbeat or stop. headers_only checks HTTP status, not JSON confirmation."""
     host = (state.get("host") or DEFAULT_HOST).rstrip("/")
     token = state["access_token"]
     endpoint = "streaming-notify-stop" if stop else "streaming-notify-heartbeat"
@@ -259,7 +260,13 @@ def send_heartbeat(
             json=body,
             headers=build_headers(token, state.get("user_agent") or DEFAULT_UA),
             timeout=timeout,
+            # Never replay a background POST at another endpoint after shutdown.
+            **({"stream": True, "allow_redirects": False} if headers_only else {}),
         )
+        if headers_only:
+            # A trickling body can outlive a requests inactivity timeout.
+            r.close()
+            return r.status_code == 200
         return r.status_code == 200 and r.json().get("status") == "ok"
     except Exception:
         return False
