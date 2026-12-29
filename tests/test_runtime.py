@@ -70,9 +70,17 @@ class ProcessTests(unittest.TestCase):
                "-nostats", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
                "-frames:v", "100", "-c:v", "mpeg2video", "-f", "mpegts", "pipe:1"]
         read_fd, write_fd = os.pipe()
-        os.close(read_fd)
+        first = []
+        def receive():
+            with os.fdopen(read_fd, "rb", buffering=0) as reader:
+                first.append(reader.read(188))
+        consumer = threading.Thread(target=receive, daemon=True)
+        consumer.start()
         with os.fdopen(write_fd, "wb") as output:
             code, reason, ok = runtime.run_ffmpeg(cmd, output, threading.Event(), time.monotonic() + 10)
+        consumer.join(timeout=2)
+        self.assertFalse(consumer.is_alive())
+        self.assertTrue(first and first[0].startswith(b"\x47"), "expected a real MPEG-TS sync byte before disconnect")
         self.assertNotEqual(code, 0)
         self.assertEqual(reason, "output closed")
         self.assertFalse(ok)
@@ -164,8 +172,15 @@ sys.stdout.buffer.write(b"continued")
             return b"frame=1\ntotal_size=188\n"
 
         proc.stderr.read1.side_effect = drain_on_exit
-        with patch.object(runtime.subprocess, "Popen", return_value=proc):
-            result = runtime.run_ffmpeg([], None, threading.Event(), time.monotonic() - 1)
+        with patch.object(runtime.time, "monotonic", return_value=10) as clock:
+            def spawn(*args, **kwargs):
+                clock.return_value = 12
+                return proc
+            with patch.object(runtime.subprocess, "Popen", side_effect=spawn):
+                result = runtime.run_ffmpeg([], None, threading.Event(), 11)
+        proc.terminate.assert_called_once()
+        self.assertTrue(terminated.is_set())
+        self.assertGreaterEqual(proc.stderr.read1.call_count, 2)
         self.assertEqual(result, (-1, "deadline", False))
 
     def test_video_duration_excludes_setup_and_progress_after_deadline(self):
@@ -358,6 +373,111 @@ sys.stdout.buffer.write(b"continued")
 
 
 class SessionTests(unittest.TestCase):
+    def test_missing_and_broken_diagnostics_do_not_write_into_the_media_stream(self):
+        output = io.StringIO()
+        with patch.object(bridge.sys, "stdout", output):
+            with patch.object(bridge.sys, "stderr", None):
+                bridge.log("private diagnostic")
+            self.assertEqual(output.getvalue(), "")
+            sink = io.StringIO()
+            sink.close()
+            with redirect_stderr(sink):
+                bridge.log("closed")
+            with redirect_stderr(io.StringIO()) as log:
+                bridge.log("next diagnostic")
+            self.assertIn("next diagnostic", log.getvalue())
+        self.assertEqual(output.getvalue(), "")
+
+    def test_unread_diagnostics_pipe_cannot_block_shutdown(self):
+        script = """
+import os, sys
+import bridge
+before = os.get_blocking(2)
+bridge.log('first diagnostic')
+for _ in range(8192):
+    bridge.log('x' * 256)
+assert os.get_blocking(2) == before
+"""
+        with subprocess.Popen([sys.executable, "-B", "-c", script], cwd=Path(bridge.__file__).parent,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                self.fail("unread stderr kept the process alive")
+            output, diagnostics = proc.communicate()
+            self.assertEqual(code, 0, diagnostics[:250])
+            self.assertIn(b"first diagnostic", diagnostics)
+            self.assertEqual(output, b"")
+
+    def test_merged_stderr_never_adds_text_to_a_binary_pipe(self):
+        code = "import bridge,sys; bridge.log('not media'); sys.stdout.buffer.write(b'\\x47\\xff')"
+        data = subprocess.check_output([sys.executable, "-B", "-c", code], cwd=Path(bridge.__file__).parent,
+                                       stderr=subprocess.STDOUT, timeout=5)
+        self.assertEqual(data, b"\x47\xff")
+
+    @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
+    def test_merged_pipe_still_reports_diagnostics_when_discarding_media(self):
+        script = """
+import bridge
+bridge.zte.load_state = lambda path: {}
+assert bridge.main(['--seconds', '1', '--discard']) == 1
+bridge.log('after session')
+"""
+        diagnostics = subprocess.check_output([sys.executable, "-B", "-c", script], cwd=Path(bridge.__file__).parent,
+                                              stderr=subprocess.STDOUT, timeout=5)
+        self.assertIn(b"--oid", diagnostics)
+        self.assertNotIn(b"after session", diagnostics)
+
+    @unittest.skipIf(os.name == "nt", "Unix socket descriptor")
+    def test_unread_socket_stderr_does_not_block_exit(self):
+        code = "import bridge\nfor _ in range(8192): bridge.log('x' * 256)"
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            result = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(bridge.__file__).parent,
+                                    stdout=subprocess.PIPE, stderr=writer, timeout=5, check=True)
+            self.assertEqual(result.stdout, b"")
+            reader.settimeout(1)
+            self.assertTrue(reader.recv(256))
+
+    def test_diagnostics_respect_a_nonblocking_pipe_and_survive_a_closed_reader(self):
+        reader, writer = os.pipe()
+        with os.fdopen(writer, "w", encoding="utf-8") as output, redirect_stderr(output):
+            os.set_blocking(writer, False)
+            with os.fdopen(reader, "rb", buffering=0) as consumer:
+                os.set_blocking(reader, False)
+                bridge.log("恢复正常")
+                self.assertIn("恢复正常".encode(), consumer.read(256) or b"")
+            bridge.log("consumer closed")
+            self.assertFalse(os.get_blocking(writer))
+
+    @patch.object(bridge.zte, "get_stream_token", return_value={"reqserver": "test"})
+    def test_cancellation_during_proxy_setup_does_not_spawn_a_child(self, fetch):
+        for mode in ("stop", "reader", "deadline"):
+            with self.subTest(mode=mode):
+                stop = threading.Event()
+                proxy = Mock(local_url="rtsp://127.0.0.1/test")
+                read_fd, write_fd = os.pipe()
+                now = time.monotonic()
+                with os.fdopen(read_fd, "rb") as consumer, os.fdopen(write_fd, "wb") as output, \
+                     patch.object(bridge.time, "monotonic", return_value=now) as clock:
+                    def setup(*args):
+                        if mode == "stop":
+                            stop.set()
+                        if mode == "reader":
+                            consumer.close()
+                        if mode == "deadline":
+                            clock.return_value = now + 30
+                        return proxy
+                    with patch.object(bridge, "TlsRtspProxy", side_effect=setup), \
+                         patch.object(runtime.subprocess, "Popen", side_effect=OSError("unexpected launch")) as spawn, \
+                         redirect_stderr(io.StringIO()):
+                        code = bridge.stream({}, "oid", 1, "", output, stop, now + 20 if mode == "deadline" else None)
+                    proxy.close.assert_called_once()
+                    spawn.assert_not_called()
+                    self.assertEqual(code, int(mode == "deadline"))
+
     @patch.object(bridge, "TlsRtspProxy")
     def test_disconnected_consumer_cancels_between_fetch_and_proxy(self, proxy):
         read_fd, write_fd = os.pipe()

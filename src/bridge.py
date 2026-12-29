@@ -28,13 +28,16 @@ import os
 import signal
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
 from contextlib import closing, nullcontext, suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 LAUNCHER_PID = os.getppid()
+_stdout_media = ContextVar("stdout_media", default=True)
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -47,8 +50,58 @@ from stream_runtime import (  # noqa: E402
 from rtsp_protocol import Endpoint, build_options_reply, messages, rewrite_rtsp_header  # noqa: E402,F401
 
 
+def _shares_stdout(fd: int) -> bool:
+    """Detect a launcher merging separate stderr and stdout objects (2>&1)."""
+    try:
+        other = sys.stdout.fileno()
+        if fd == other:
+            return True
+        if os.name != "nt":
+            return os.path.samestat(os.fstat(fd), os.fstat(other))
+        # Windows fstat reports zero for both device and inode on pipes,
+        # including unrelated pipes. Compare the underlying handle objects.
+        import ctypes
+        import msvcrt
+        from ctypes.wintypes import HANDLE
+        a, b = HANDLE(msvcrt.get_osfhandle(fd)), HANDLE(msvcrt.get_osfhandle(other))
+        return a.value == b.value or bool(ctypes.windll.kernelbase.CompareObjectHandles(a, b))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
 def log(msg: str) -> None:
-    print(f"{time.strftime('%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+    stream = sys.stderr
+    # print(file=None) falls back to stdout, which carries binary media.
+    if stream is None or (stream is sys.stdout and _stdout_media.get()):
+        return
+    text = f"{time.strftime('%m-%d %H:%M:%S')} {msg}"
+    try:
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError):
+            fd = None
+        mode = os.fstat(fd).st_mode if fd is not None else 0
+        if _stdout_media.get() and fd is not None and not stat.S_ISCHR(mode) and _shares_stdout(fd):
+            return
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            print(text, file=stream, flush=True)
+            return
+
+        # A launcher can leave stderr open without reading it. Drop diagnostics
+        # when its pipe fills rather than blocking reconnect or shutdown. Use
+        # the descriptor directly so no failed write is buffered for exit.
+        data = (text + os.linesep).encode(stream.encoding or "utf-8", "backslashreplace")
+        blocking = os.get_blocking(fd)
+        if blocking:
+            os.set_blocking(fd, False)
+        try:
+            os.write(fd, data)
+        finally:
+            if blocking:
+                os.set_blocking(fd, True)
+    except (OSError, ValueError):
+        # Logging is best-effort, including when the consumer already left.
+        pass
 
 
 def build_ffmpeg_cmd(ffmpeg_exe: str, rtsp_url: str, *, no_audio: bool = False) -> list[str]:
@@ -394,7 +447,14 @@ def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    mode = _stdout_media.set(not args.discard and args.output is None)
+    try:
+        return _main(args)
+    finally:
+        _stdout_media.reset(mode)
 
+
+def _main(args: argparse.Namespace) -> int:
     import imageio_ffmpeg
 
     try:

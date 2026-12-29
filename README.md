@@ -122,6 +122,7 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<密码>@127.0.0.1:8554/cam1_sub" -fr
 常驻模式等待首帧最多 30 秒。从首帧开始，视频帧数或已报告的输出字节数连续 20 秒未增加会回收进程并重连。FFmpeg 从未报告有效字节计数时，常驻模式仅按帧数检测停滞。
 限时自测要求 FFmpeg 运行至截止时刻，最近 3 秒内有新视频帧且输出字节数有增长。启动及探测也占用时间，网络较慢时可将 `--seconds` 延长到 15。自测成功只代表转封装进度，实际画面还需解码确认。
 FFmpeg 的标准输出仅保留视频流，错误输出持续读取并只记录类别。自测时长约束取流和重试，退出还需等待子进程回收和最后一次停播请求。
+请让启动器分别接收标准输出和错误输出。向标准输出推流时，如果检测到两路合并，桥接程序会省略日志，避免文字混入视频。错误输出管道已满或关闭时也可能丢弃日志。用 `--discard` 或 `--output` 自测时可合并查看诊断信息。
 
 第三方依赖由用户单独安装或下载，本仓库不重新分发：[go2rtc](https://github.com/AlexxIT/go2rtc)（MIT）、[requests](https://github.com/psf/requests)（Apache-2.0）、[imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)（BSD-2-Clause）、FFmpeg（LGPL/GPL）与 [uv](https://github.com/astral-sh/uv)（Apache-2.0 OR MIT）。
 
@@ -173,6 +174,8 @@ ffmpeg -rtsp_transport tcp -i "rtsp://rtsp:<PASSWORD>@127.0.0.1:8554/cam1" -fram
 Use `--state <path>` with setup, check or bridge to select a session file. Setup keeps blank fields unchanged, checks for concurrent edits and replaces the file only after syncing the new data. The check validates the returned address without displaying device IDs, signed URLs or response bodies. Use the timed bridge check to verify actual video.
 
 For a timed capture, replace `--discard` with `--output test.ts`. This creates a new binary file and refuses to overwrite an existing one. Failed checks can leave a partial recording. Without either option, connect stdout to a pipe or file. The bridge refuses to send binary data to an interactive terminal. Omit `--oid` to select the default device. An empty override is rejected.
+
+Keep stdout and stderr separate. When streaming to stdout, the bridge suppresses its diagnostics if it detects a merged stream to avoid corrupting the video. Logs may also be dropped when the stderr pipe is full or closed. Merged diagnostics are available with `--discard` or `--output`.
 
 Optional: you can also expose Mi Home / Lockin smart peephole cameras (tested with **Loock CatX `loock.cateye.v07`** at **1080p HEVC + G.711 A-law audio**) in the same `go2rtc` instance via `Add -> Xiaomi` on `http://127.0.0.1:1984/add.html` — set `model=loock.cateye.v06` to reuse the compatible `cs2` protocol, allow UDP inbound for `go2rtc.exe`, and use on-demand viewing to preserve battery.
 

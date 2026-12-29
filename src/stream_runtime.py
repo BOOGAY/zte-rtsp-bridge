@@ -243,6 +243,13 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
             del tail[:-4096]
         progress.finish()
 
+    # Proxy construction may have outlived the consumer or the test budget.
+    if stop.is_set():
+        return -1, "cancelled", False
+    if output_closed(output):
+        return -1, "output closed", False
+    if not remaining(deadline, 1.0):
+        return -1, "deadline", False
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE) as proc:
         reader = threading.Thread(target=drain, args=(proc.stderr,), name="ffmpeg-stderr", daemon=True)
         try:
