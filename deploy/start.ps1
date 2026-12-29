@@ -27,7 +27,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'src\state.json') -PathType Le
 }
 
 function Get-BridgeLogAccess([IO.FileInfo]$LogFile) {
-    if ($LogFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    # A replacement in an ordinary directory would lose file-level EFS encryption.
+    if ($LogFile.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Encrypted)) { return }
     # A new output file inherits the directory ACL; File.Replace can keep
     # the archive's ACL. Leave custom file-level permissions in place.
     $acl = if ($PSVersionTable.PSEdition -eq 'Core') {
