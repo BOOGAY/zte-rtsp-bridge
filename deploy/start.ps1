@@ -5,7 +5,7 @@
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy RemoteSigned -File deploy\start.ps1
 #>
-param([switch]$Foreground)
+param([switch]$Foreground, [switch]$NoLogHistory)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -22,6 +22,51 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "缺少 $exe" }
 if (-not (Test-Path -LiteralPath $uvPath -PathType Leaf)) { throw "未找到 uv" }
 if (-not (Test-Path -LiteralPath (Join-Path $root 'src\state.json') -PathType Leaf)) {
     throw "缺少 src\state.json，请先完成会话设置。"
+}
+
+function Get-BridgeLogAccess([IO.FileInfo]$LogFile) {
+    if ($LogFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    # A new output file inherits the directory ACL; File.Replace can keep
+    # the archive's ACL. Leave custom file-level permissions in place.
+    $acl = if ($PSVersionTable.PSEdition -eq 'Core') {
+        [IO.FileSystemAclExtensions]::GetAccessControl($LogFile)
+    } else {
+        $LogFile.GetAccessControl()
+    }
+    if ($acl.AreAccessRulesProtected -or
+        $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]).Count -ne 0) { return }
+    return $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+}
+
+function Save-PreviousBridgeLog([string]$LogPath) {
+    # The per-installation mutex is held. Rotate by rename, never by reading
+    # a potentially large log into memory, and skip empty startup attempts.
+    try {
+        $current = [IO.FileInfo]::new($LogPath)
+        if (-not $current.Exists -or $current.Length -eq 0) { return }
+        $access = Get-BridgeLogAccess $current
+        if (-not $access) { return }
+        # A same-volume move can keep an inherited ACL from another parent.
+        # Compare with a new empty file before recreating the output path.
+        $sample = [IO.FileInfo]::new((Join-Path $current.DirectoryName ([IO.Path]::GetRandomFileName())))
+        $stream = [IO.FileStream]::new($sample.FullName, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+            [IO.FileShare]'ReadWrite,Delete', 4096, [IO.FileOptions]::DeleteOnClose)
+        try {
+            if ($access -cne (Get-BridgeLogAccess $sample)) { return }
+        } finally {
+            $stream.Dispose()
+        }
+        $previousLog = [IO.Path]::ChangeExtension($LogPath, 'previous.log')
+        if ([IO.File]::Exists($previousLog)) {
+            if ($access -cne (Get-BridgeLogAccess ([IO.FileInfo]::new($previousLog)))) { return }
+            [IO.File]::Replace($LogPath, $previousLog, [NullString]::Value)
+        } else {
+            [IO.File]::Move($LogPath, $previousLog)
+        }
+    } catch {
+        # A locked archive must not prevent the service from starting.
+        Write-Warning "无法保留上一份 $($current.Name)，本次启动可能覆盖该日志。"
+    }
 }
 
 function Start-LocalBridge {
@@ -76,10 +121,15 @@ function Start-LocalBridge {
         } else {
             $logDir = Join-Path $root 'logs'
             [IO.Directory]::CreateDirectory($logDir) | Out-Null
+            $outLog = Join-Path $logDir 'go2rtc.log'
+            $errLog = Join-Path $logDir 'go2rtc_err.log'
+            if (-not $NoLogHistory) {
+                Save-PreviousBridgeLog $outLog
+                Save-PreviousBridgeLog $errLog
+            }
             $process = Start-Process -FilePath $exe -ArgumentList '-config', $cfg `
                 -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-                -RedirectStandardOutput (Join-Path $logDir 'go2rtc.log') `
-                -RedirectStandardError (Join-Path $logDir 'go2rtc_err.log')
+                -RedirectStandardOutput $outLog -RedirectStandardError $errLog
             if ($process.WaitForExit(800)) {
                 throw "go2rtc 启动后立即退出，请检查 logs\go2rtc_err.log。"
             }

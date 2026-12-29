@@ -1,4 +1,4 @@
-"""Exercise two first-run prompts without starting a real service."""
+"""Exercise first-run prompts and background restarts with a synthetic process."""
 import os
 import shutil
 import subprocess
@@ -33,6 +33,8 @@ DUMMY = """
 class Dummy {
     static int Main() {
         System.IO.File.AppendAllText("invoked", "started\\n");
+        System.Console.WriteLine("diagnostic output");
+        System.Console.Error.WriteLine("diagnostic error");
         return System.Environment.GetEnvironmentVariable("RTSP_PASS") == "fixture1" ? 0 : 17;
     }
 }
@@ -60,6 +62,130 @@ class WindowsLauncherTest(unittest.TestCase):
         self.password = self.root / "rtsp_pass.txt"
         self.invoked = self.root / "invoked"
         self.cmd = [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", "fixture.ps1"]
+
+    def failed_restart(self, *options):
+        self.password.write_bytes(b"fixture1")
+        env = dict(os.environ, PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"])
+        result = subprocess.run([*self.cmd[:-1], "deploy/start.ps1", *options], cwd=self.root, env=env,
+                                capture_output=True, timeout=10)
+        # Even a clean immediate exit is a failed background launch.
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"fixture1", result.stdout + result.stderr)
+        self.assertTrue(self.invoked.is_file())
+        return result
+
+    def test_background_diagnostics_keep_one_previous_nonempty_log_per_stream(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "go2rtc.log").write_bytes(b"old output")
+        (logs / "go2rtc_err.log").write_bytes(b"old error")
+        self.failed_restart()
+        previous_out = logs / "go2rtc.previous.log"
+        previous_err = logs / "go2rtc_err.previous.log"
+        self.assertEqual(previous_out.read_bytes(), b"old output")
+        self.assertEqual(previous_err.read_bytes(), b"old error")
+        self.assertIn(b"diagnostic output", (logs / "go2rtc.log").read_bytes())
+        self.assertIn(b"diagnostic error", (logs / "go2rtc_err.log").read_bytes())
+        (logs / "go2rtc.log").write_bytes(b"")
+        self.failed_restart()
+        self.assertEqual(previous_out.read_bytes(), b"old output")
+        self.assertIn(b"diagnostic error", previous_err.read_bytes())
+        self.assertEqual(len(list(logs.iterdir())), 4)
+        self.assertEqual(self.invoked.read_text(), "started\nstarted\n")
+
+    def test_custom_file_permissions_are_not_replaced_by_directory_inheritance(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        current = logs / "go2rtc.log"
+        current.write_bytes(b"restricted diagnostic")
+        permissions = self.cmd[:-2] + ["-Command"]
+        protected = subprocess.run([*permissions, r"""
+            $ErrorActionPreference = 'Stop'
+            $log = [IO.FileInfo]::new('logs\go2rtc.log')
+            $acl = $log.GetAccessControl()
+            $acl.SetAccessRuleProtection($true, $true)
+            $log.SetAccessControl($acl)
+            if (-not $log.GetAccessControl().AreAccessRulesProtected) { exit 2 }
+        """], cwd=self.root, capture_output=True, timeout=8)
+        self.assertEqual(protected.returncode, 0, protected.stderr.decode("mbcs", errors="replace"))
+        self.failed_restart()
+        result = subprocess.run([*permissions, r"""
+            [IO.FileInfo]::new('logs\go2rtc.log').GetAccessControl().AreAccessRulesProtected
+        """], cwd=self.root, check=True, capture_output=True, timeout=8)
+        self.assertEqual(result.stdout.strip(), b"True")
+        self.assertFalse((logs / "go2rtc.previous.log").exists())
+        self.assertIn(b"diagnostic output", current.read_bytes())
+
+    def test_inherited_permissions_from_a_different_directory_are_preserved(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "normal").write_bytes(b"fixture")
+        (self.root / "private").mkdir()
+        # Moving within a volume can retain a completely inherited DACL
+        # from a different parent. No one is granted access to real logs.
+        permissions = self.cmd[:-2] + ["-Command"]
+        prepare = subprocess.run([*permissions, r"""
+            $ErrorActionPreference = 'Stop'
+            $private = [IO.DirectoryInfo]::new('private')
+            $acl = $private.GetAccessControl()
+            $acl.SetAccessRuleProtection($true, $false)
+            $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                $owner, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.SetAccessRule($rule)
+            $private.SetAccessControl($acl)
+            [IO.File]::WriteAllText('private\current.log', 'restricted')
+            [IO.File]::Move('private\current.log', 'logs\go2rtc.log')
+            $moved = [IO.FileInfo]::new('logs\go2rtc.log').GetAccessControl()
+            $normal = [IO.FileInfo]::new('logs\normal').GetAccessControl()
+            if ($moved.AreAccessRulesProtected -or
+                $moved.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]).Count -ne 0 -or
+                $moved.GetSecurityDescriptorSddlForm('Access') -eq $normal.GetSecurityDescriptorSddlForm('Access')) { exit 3 }
+            $moved.GetSecurityDescriptorSddlForm('Access')
+        """], cwd=self.root, capture_output=True, timeout=8)
+        if prepare.returncode == 3:
+            self.skipTest("volume did not retain a distinct inherited DACL on move")
+        self.assertEqual(prepare.returncode, 0, prepare.stderr.decode("mbcs", errors="replace"))
+        self.failed_restart()
+        after = subprocess.run([*permissions, r"""
+            [IO.FileInfo]::new('logs\go2rtc.log').GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+        """], cwd=self.root, check=True, capture_output=True, timeout=8)
+        self.assertTrue(prepare.stdout.strip() == after.stdout.strip(), "inherited ACL changed during rotation")
+        self.assertFalse((logs / "go2rtc.previous.log").exists())
+
+    def test_no_history_skips_rotation_without_removing_existing_history(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "go2rtc.log").write_bytes(b"older output")
+        (logs / "go2rtc_err.log").write_bytes(b"older error")
+        (logs / "go2rtc.previous.log").write_bytes(b"retained")
+        self.failed_restart("-NoLogHistory")
+        self.assertEqual((logs / "go2rtc.previous.log").read_bytes(), b"retained")
+        self.assertFalse((logs / "go2rtc_err.previous.log").exists())
+        self.assertIn(b"diagnostic error", (logs / "go2rtc_err.log").read_bytes())
+
+    def test_open_history_file_that_denies_replacement_is_preserved(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "go2rtc.log").write_bytes(b"last run")
+        previous = logs / "go2rtc.previous.log"
+        previous.write_bytes(b"opened by a reader")
+        with previous.open("rb") as reader:
+            self.failed_restart()
+            self.assertEqual(reader.read(), b"opened by a reader")
+        self.assertEqual(previous.read_bytes(), b"opened by a reader")
+        self.assertIn(b"diagnostic output", (logs / "go2rtc.log").read_bytes())
+
+    def test_busy_previous_log_does_not_block_a_restart(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "go2rtc.log").write_bytes(b"older output")
+        blocked = logs / "go2rtc.previous.log"
+        blocked.mkdir()
+        (blocked / "keep").write_bytes(b"unrelated")
+        self.failed_restart()
+        self.assertEqual((blocked / "keep").read_bytes(), b"unrelated")
+        self.assertIn(b"diagnostic output", (logs / "go2rtc.log").read_bytes())
 
     def during_prompt(self, action):
         with subprocess.Popen([*self.cmd, "1"], cwd=self.root, stdout=subprocess.PIPE,
