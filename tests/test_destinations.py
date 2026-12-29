@@ -44,6 +44,29 @@ class DestinationTests(unittest.TestCase):
                 self.assertIs(run.call_args.args[4], output)
                 self.assertFalse(output.closed)
 
+    @unittest.skipUnless(importlib.util.find_spec("imageio_ffmpeg"), "optional imageio-ffmpeg")
+    def test_legacy_pipe_preserves_stream_selection_and_audio_defaults(self):
+        cases = (
+            ([], 2, False),
+            (["--sub"], 1, False),
+            (["--sub", "--quality", "2"], 2, False),
+            (["--quality", "0", "--sub"], 0, False),
+            (["--sub", "--no-audio"], 1, True),
+            (["--quality", "1", "--no-audio"], 1, True),
+        )
+        with tempfile.TemporaryFile() as output, \
+             patch.object(bridge.zte, "load_state", return_value={"oid": "default"}), \
+             patch.object(bridge.sys, "stdout", Mock(buffer=output)):
+            for argv, quality, no_audio in cases:
+                with self.subTest(argv=argv), patch.object(bridge, "run_session", return_value=0) as run:
+                    self.assertEqual(bridge.main(argv), 0)
+                    run.assert_called_once()
+                    _, _, selected, _, destination, options = run.call_args.args
+                    self.assertEqual(selected, quality)
+                    self.assertIs(options.no_audio, no_audio)
+                    self.assertIs(destination, output)
+                    self.assertEqual(options.seconds, 0)
+
     def test_timed_destinations_are_exclusive_and_cannot_replace_live_stdout(self):
         for args in (["--output", "sample.ts"], ["--discard"],
                      ["--seconds", "0", "--output", "sample.ts"],
