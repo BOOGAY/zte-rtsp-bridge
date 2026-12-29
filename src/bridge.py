@@ -154,9 +154,10 @@ class TlsRtspProxy:
             if self._track(client) and not self._start_worker("rtsp-client", self._handle_client, client):
                 self._release(client)
 
-    def _connect(self) -> ssl.SSLSocket:
+    def _connect(self, deadline: float | None = None) -> ssl.SSLSocket:
         ctx = self._make_ssl_ctx()
-        deadline = time.monotonic() + 15
+        if deadline is None:
+            deadline = time.monotonic() + 15
         addresses = resolve_stream(self.endpoint.host, self.endpoint.port, self._closed, deadline)
         for family, kind, proto, _, address in addresses:
             timeout = remaining(deadline, 15)
@@ -171,6 +172,8 @@ class TlsRtspProxy:
             try:
                 raw.settimeout(timeout)
                 raw.connect(address)
+                if not remaining(deadline, 15):
+                    break
                 # Wrapping takes ownership of the descriptor. Swap it under
                 # the lock, but never hold the lock across a network wait.
                 with self._lock:
@@ -188,9 +191,17 @@ class TlsRtspProxy:
 
     def _handle_client(self, client: socket.socket) -> None:
         try:
-            upstream = self._connect()
+            deadline = time.monotonic() + 15
+            upstream = self._connect(deadline)
             try:
+                # Socket wrapping and lock contention also consume startup time.
+                timeout = remaining(deadline, 15)
+                if self._closed.is_set() or not timeout:
+                    return
+                upstream.settimeout(timeout)
                 upstream.do_handshake()
+                # A slow connection must not shorten all future media reads.
+                upstream.settimeout(15)
                 self._forward(client, upstream)
             finally:
                 self._release(upstream)
@@ -278,17 +289,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+# Requests timeouts do not bound resolver hangs or a trickling response.
+# A returning worker can only deliver its result to the original waiter.
+_request_slots = threading.BoundedSemaphore(2)
+
+
+def _request_stream(state, oid, quality, stop, deadline):
+    if stop.is_set() or not remaining(deadline, 1.0):
+        return None
+    # Allow the original 15 s per connect/read phase while bounding the
+    # entire operation. A shorter user deadline always takes precedence.
+    expires = time.monotonic() + 30.0
+    if deadline is not None:
+        expires = min(expires, deadline)
+    done = threading.Event()
+    result = error = None
+
+    def request():
+        nonlocal result, error
+        try:
+            if not stop.is_set() and (budget := remaining(expires, 15.0)):
+                result = zte.get_stream_token(state, oid=oid, quality=quality, timeout=budget)
+        except Exception as exc:
+            error = exc
+        finally:
+            _request_slots.release()
+            done.set()
+
+    if not _request_slots.acquire(blocking=False):
+        raise TimeoutError("Previous stream requests are still pending")
+    try:
+        threading.Thread(target=request, name="bridge-url", daemon=True).start()
+    except RuntimeError:
+        _request_slots.release()
+        raise
+    while not stop.is_set() and (wait := remaining(expires, 0.1)):
+        if done.wait(wait):
+            if not remaining(expires, 1.0):
+                break
+            if error is not None:
+                raise error
+            return result
+    if stop.is_set() or not remaining(deadline, 1.0):
+        return None
+    raise TimeoutError("Stream request timed out")
+
+
 def stream(state, oid, quality, ffmpeg, out, stop, deadline, *, no_audio=False) -> int:
     failures = 0
     completed = False
-    while not stop.is_set() and (timeout := remaining(deadline, 15.0)) > 0:
+    while not stop.is_set() and remaining(deadline, 15.0) > 0:
         if output_closed(out):
             log("下游已关闭，停止取流")
             return 0 if deadline is None else 1
         try:
-            result = zte.get_stream_token(state, oid=oid, quality=quality, timeout=timeout)
+            result = _request_stream(state, oid, quality, stop, deadline)
             if stop.is_set() or output_closed(out) or not remaining(deadline, 1.0):
                 break
+            if result is None:
+                raise TimeoutError("Stream request expired")
             proxy = TlsRtspProxy(result["reqserver"])
         except Exception as exc:
             # Requests exceptions can include credentials in the query string.

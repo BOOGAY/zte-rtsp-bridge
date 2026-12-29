@@ -176,7 +176,7 @@ sys.stdout.buffer.write(b"continued")
             clock.return_value = 20
             tracker.feed(b"frame=1\n")
             clock.return_value = 39.99
-            tracker.feed(b"frame=2\n")
+            tracker.feed(b"frame=2\ntotal_size=376\n")
             self.assertFalse(tracker.has_video(40, 20))
             clock.return_value = 40
             tracker.feed(b"frame=3\n")
@@ -186,6 +186,90 @@ sys.stdout.buffer.write(b"continued")
             self.assertTrue(tracker.has_video(40, 20))
             self.assertEqual(tracker.frames, 3)
             self.assertFalse(tracker.has_video(44, 20))
+
+    def test_a_late_first_frame_can_be_followed_by_a_separate_output_report(self):
+        clock = Mock(return_value=0)
+        tracker = runtime.VideoProgress()
+        proc = Mock()
+        proc.__enter__ = Mock(return_value=proc)
+        proc.__exit__ = Mock(return_value=False)
+        proc.stderr.read1.return_value = b""
+        proc.returncode = 0
+        proc.poll.return_value = 0
+        reports = iter([(1,b"total_size=188\n"),(25,b"frame=1\n"),(25.1,b"total_size=376\n")])
+        def advance(*,timeout=None):
+            if timeout is None:
+                return 0
+            report = next(reports,None)
+            if not report:
+                return 0
+            clock.return_value, data = report
+            tracker.feed(data)
+            raise runtime.subprocess.TimeoutExpired([],timeout)
+        proc.wait.side_effect = advance
+        with patch.object(runtime.time,"monotonic",clock), \
+             patch.object(runtime,"VideoProgress",return_value=tracker), \
+             patch.object(runtime.subprocess,"Popen",return_value=proc):
+            code, reason, ok = runtime.run_ffmpeg([],None,threading.Event(),None)
+        self.assertNotEqual(reason,"video stalled")
+        self.assertTrue(ok)
+
+    def test_stall_window_starts_at_the_first_frame_not_a_header_or_audio_packet(self):
+        tracker = runtime.VideoProgress()
+        with patch.object(runtime.time, "monotonic") as clock:
+            clock.return_value = 1
+            tracker.feed(b"frame=0\ntotal_size=188\n")
+            self.assertEqual(tracker.stall_deadline(0,30,20),30)
+            clock.return_value = 25
+            tracker.feed(b"frame=1\n")
+            self.assertEqual(tracker.stall_deadline(0,30,20),45)
+            clock.return_value = 26
+            tracker.feed(b"total_size=376\nframe=2\n")
+            self.assertEqual(tracker.stall_deadline(0,30,20),46)
+
+    def test_video_stall_timer_still_runs_before_first_output(self):
+        tracker = runtime.VideoProgress()
+        with patch.object(runtime.time, "monotonic", return_value=1):
+            tracker.feed(b"frame=1\ntotal_size=0\n")
+        self.assertEqual(tracker.stall_deadline(0,30,20),21)
+
+    def test_unknown_output_size_never_confirms_output_or_force_restarts_live_video(self):
+        tracker = runtime.VideoProgress()
+        with patch.object(runtime.time, "monotonic") as clock:
+            clock.return_value = 1
+            tracker.feed(b"frame=1\ntotal_size=N/A\n")
+            clock.return_value = 40
+            tracker.feed(b"frame=800\ntotal_size=N/A\n")
+        self.assertEqual(tracker.stall_deadline(0,30,20),60)
+        self.assertFalse(tracker.has_video(40,0))
+
+    def test_frames_alone_do_not_refresh_a_stale_output_count(self):
+        tracker = runtime.VideoProgress(deadline=40.0)
+        with patch.object(runtime.time, "monotonic") as clock:
+            clock.return_value = 10
+            tracker.feed(b"frame=1\ntotal_size=188\n")
+            clock.return_value = 12
+            tracker.feed(b"frame=2\ntotal_size=188\n")
+            self.assertTrue(tracker.has_video(12, 0))
+            clock.return_value = 39
+            tracker.feed(b"frame=30\ntotal_size=188\n")
+            self.assertFalse(tracker.has_video(40, 0))
+            self.assertFalse(tracker.has_video(40, 20))
+            tracker.feed(b"total_size=376\n")
+            self.assertTrue(tracker.has_video(40, 20))
+
+    def test_stuck_process_is_reaped_even_if_frames_continue(self):
+        cmd = [sys.executable, "-c", (
+            "import sys, time\n"
+            "for n in range(60):\n"
+            " print('frame=' + str(n+1) + '\\ntotal_size=188', file=sys.stderr, flush=True)\n"
+            " time.sleep(0.03)\n"
+        )]
+        with tempfile.TemporaryFile() as out:
+            code, reason, ok = runtime.run_ffmpeg(cmd, out, threading.Event(), None, stall_timeout=0.2)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(reason, "video stalled")
+        self.assertFalse(ok)
 
     def test_stuck_process_is_reaped_even_if_audio_bytes_continue(self):
         cmd = [sys.executable, "-c", (
@@ -438,6 +522,89 @@ class SessionTests(unittest.TestCase):
         with patch.object(bridge.zte, "get_stream_token", side_effect=fetch):
             self.assertEqual(bridge.stream({}, "oid", 2, "", None, event, None), 0)
         proxy.assert_not_called()
+
+    def test_blocked_url_lookup_cannot_keep_a_cancelled_or_timed_session_alive(self):
+        for timed in (False, True):
+            with self.subTest(timed=timed):
+                entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+                stop = threading.Event()
+                results = []
+                def blocked(*args, **kwargs):
+                    entered.set()
+                    release.wait(5)
+                    finished.set()
+                    return {"reqserver": "test"}
+                def run():
+                    deadline = time.monotonic() + 0.35 if timed else None
+                    results.append(bridge.stream({}, "oid", 2, "", None, stop, deadline))
+                with patch.object(bridge.zte, "get_stream_token", side_effect=blocked) as fetch, \
+                     patch.object(bridge, "TlsRtspProxy") as proxy, redirect_stderr(io.StringIO()):
+                    worker = threading.Thread(target=run, daemon=True)
+                    worker.start()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        if not timed:
+                            stop.set()
+                        worker.join(timeout=1.5)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(results, [1 if timed else 0])
+                        self.assertFalse(finished.is_set())
+                        fetch.assert_called_once()
+                    finally:
+                        release.set()
+                        self.assertTrue(finished.wait(2))
+                        worker.join(timeout=2)
+                    proxy.assert_not_called()
+
+    def test_live_lookup_allows_separate_connect_and_read_budgets_but_rejects_a_late_result(self):
+        for duration in (16, 31):
+            with self.subTest(duration=duration):
+                clock = Mock(return_value=10.0)
+                def fetch(*args, **kwargs):
+                    clock.return_value += duration
+                    return {"reqserver": "test"}
+                with patch.object(bridge.time, "monotonic", clock), \
+                     patch.object(bridge.zte, "get_stream_token", side_effect=fetch) as get:
+                    if duration == 16:
+                        result = bridge._request_stream({}, "oid", 1, threading.Event(), None)
+                        self.assertEqual(result, {"reqserver": "test"})
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            bridge._request_stream({}, "oid", 1, threading.Event(), None)
+                self.assertEqual(get.call_args.kwargs["timeout"],15)
+
+    def test_url_lookup_workers_are_bounded_and_slots_recover(self):
+        slots = threading.BoundedSemaphore(2)
+        release, stop = threading.Event(), threading.Event()
+        workers = []
+        entered = threading.Event()
+        def blocked(*args, **kwargs):
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(5)
+            return {"reqserver": "test"}
+        with patch.object(bridge, "_request_slots", slots), \
+             patch.object(bridge.zte, "get_stream_token", side_effect=blocked) as fetch:
+            try:
+                for _ in range(2):
+                    entered.clear()
+                    self.assertIsNone(bridge._request_stream({}, "oid", 1, stop, time.monotonic() + 0.3))
+                    self.assertTrue(entered.is_set())
+                for _ in range(10):
+                    with self.assertRaises(TimeoutError):
+                        bridge._request_stream({}, "oid", 1, stop, None)
+                self.assertEqual(fetch.call_count, 2)
+            finally:
+                release.set()
+                for worker in list(workers):
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive())
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError):
+                for _ in range(3):
+                    with self.assertRaises(RuntimeError):
+                        bridge._request_stream({}, "oid", 1, stop, None)
+            self.assertEqual(bridge._request_stream({}, "oid", 1, stop, None), {"reqserver": "test"})
+            self.assertEqual(fetch.call_count, 3)
 
     def test_cancelled_before_heartbeat_does_not_send_a_lone_stop(self):
         stop = threading.Event()

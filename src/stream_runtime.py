@@ -155,13 +155,25 @@ class VideoProgress:
         self.deadline = deadline
         self._line: bytes | None = b""
         self.frames = 0
-        self.bytes_written = 0
+        self.bytes_written = None
         self.first_video = None
         self.last_video = None
+        self.last_output = None
         self.output_error = None
 
+    def stall_deadline(self, started: float, startup_timeout: float, stall_timeout: float) -> float:
+        first, last = self.first_video, self.last_video
+        if first is None or last is None:
+            return started + startup_timeout
+        # An early header or audio packet must not shorten the first video's
+        # grace period. Some muxers never report a numeric byte count.
+        if self.bytes_written is not None:
+            last = min(last, max(first, self.last_output or first))
+        return last + stall_timeout
+
     def has_video(self, finished: float, min_video_seconds: float) -> bool:
-        return (self.bytes_written > 0 and self.first_video is not None and self.last_video is not None
+        return (self.last_output is not None and finished - self.last_output <= 3
+                and self.first_video is not None and self.last_video is not None
                 and self.last_video - self.first_video >= min_video_seconds
                 and finished - self.last_video <= 3)
 
@@ -208,7 +220,9 @@ class VideoProgress:
                     self.first_video = received
                 self.frames = value
                 self.last_video = received
-            elif name == b"total_size":
+            elif name == b"total_size" and (self.bytes_written is None or value > self.bytes_written):
+                if value > 0:
+                    self.last_output = received
                 self.bytes_written = value
 
 
@@ -242,9 +256,7 @@ def run_ffmpeg(cmd: list[str], output: BinaryIO, stop: threading.Event,
                 if not timeout:
                     timed_out = proc.poll() is None
                     break
-                last = progress.last_video
-                limit = started + startup_timeout if last is None else last + stall_timeout
-                if time.monotonic() >= limit:
+                if time.monotonic() >= progress.stall_deadline(started, startup_timeout, stall_timeout):
                     stalled = True
                     break
                 try:

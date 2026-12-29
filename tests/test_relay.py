@@ -55,6 +55,17 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(list(messages(Wire([bytes([byte]) for byte in wire]))), expected)
         self.assertEqual(list(messages(Wire([header + body[:-1]]))), [])
 
+    def test_blank_lines_between_messages_never_consume_the_next_frame(self):
+        body = b"\r\n\r\n$\x00\x00\x00"
+        message = b"RTSP/1.0 200 OK\r\nContent-Length: 8\r\n\r\n" + body
+        frame = b"$\x01\x00\x08" + body
+        options = b"OPTIONS * RTSP/1.0\r\nCSeq: 9\r\n\r\n"
+        expected = [message, frame, options, frame]
+        stream = b"\r\n" + b"\r\n\r\n\r\n".join(expected) + b"\r\n"
+        for i in range(1, len(stream)):
+            self.assertEqual(list(messages(Wire([stream[:i], stream[i:]]))), expected)
+        self.assertEqual(list(messages(Wire([bytes([b]) for b in stream]))), expected)
+
     def test_header_and_body_limits(self):
         for invalid in (b"a" * 65537, b"POST / RTSP/1.0\r\nContent-Length: 1048577\r\n\r\n",
                         b"POST / RTSP/1.0\r\nContent-Length: -1\r\n\r\n"):
@@ -82,6 +93,68 @@ class RelayLifetimeTests(unittest.TestCase):
             self.assertTrue(part)
             received.extend(part)
         self.assertEqual(received, expected)
+
+    def test_tls_uses_remaining_startup_budget_then_restores_media_timeout(self):
+        with closing(bridge.TlsRtspProxy("rtsp://example.invalid/live")) as relay:
+            addr = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 8000))]
+            clock = [100.0]
+            def resolve(*args):
+                clock[0] += 13.0
+                return addr
+            def connect(address):
+                clock[0] += 1.75
+            raw, tls, client = Mock(), Mock(), Mock()
+            raw.connect.side_effect = connect
+            def wrap(*args, **kwargs):
+                tls.settimeout(raw.settimeout.call_args.args[0])
+                return tls
+            observed = []
+            tls.do_handshake.side_effect = lambda: observed.append(tls.settimeout.call_args.args[0])
+            def forward(*args):
+                observed.append(tls.settimeout.call_args.args[0])
+            with patch("time.monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(bridge, "resolve_stream", side_effect=resolve), \
+                 patch("socket.socket", return_value=raw), \
+                 patch.object(relay, "_make_ssl_ctx") as context, \
+                 patch.object(relay, "_forward", side_effect=forward):
+                context.return_value.wrap_socket.side_effect = wrap
+                relay._handle_client(client)
+            self.assertEqual(raw.settimeout.call_args_list[0].args, (2.0,))
+            self.assertEqual(observed, [0.25, 15.0])
+            self.assertFalse(relay._connections)
+
+    def test_startup_budget_includes_socket_wrapping_before_the_handshake(self):
+        with closing(bridge.TlsRtspProxy("rtsp://example.invalid/live")) as relay:
+            addr = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 8000))]
+            clock = [100.0]
+            tls = Mock()
+            def wrap(*args, **kwargs):
+                clock[0] += 15.1
+                return tls
+            with patch("time.monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(bridge, "resolve_stream", return_value=addr), \
+                 patch("socket.socket"), patch.object(relay, "_make_ssl_ctx") as context, \
+                 patch.object(relay, "_forward") as forward:
+                context.return_value.wrap_socket.side_effect = wrap
+                relay._handle_client(Mock())
+                tls.do_handshake.assert_not_called()
+                forward.assert_not_called()
+            tls.close.assert_called_once()
+            self.assertFalse(relay._connections)
+
+    def test_expired_connect_does_not_start_tls_or_leave_a_socket(self):
+        with closing(bridge.TlsRtspProxy("rtsp://example.invalid/live")) as relay:
+            addr = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 8000))]
+            raw = Mock()
+            with patch("time.monotonic", side_effect=[100, 101, 116]), \
+                 patch.object(bridge, "resolve_stream", return_value=addr), \
+                 patch("socket.socket", return_value=raw), \
+                 patch.object(relay, "_make_ssl_ctx") as context:
+                with self.assertRaises(ConnectionError):
+                    relay._connect()
+                context.return_value.wrap_socket.assert_not_called()
+            raw.close.assert_called_once()
+            self.assertFalse(relay._connections)
 
     def test_close_during_connect(self):
         started = threading.Event()

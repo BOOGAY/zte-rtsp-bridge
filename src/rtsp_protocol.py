@@ -67,6 +67,11 @@ def messages(client):
         buf.extend(chunk)
         offset = 0
         while offset < len(buf):
+            # Ignore empty lines only at message boundaries. A CRLF split
+            # over two reads is retained until its LF arrives.
+            if buf.startswith(b"\r\n", offset):
+                offset += 2
+                continue
             if buf[offset] == 0x24:
                 if len(buf) - offset < 4:
                     break
