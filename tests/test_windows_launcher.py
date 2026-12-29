@@ -33,6 +33,7 @@ DUMMY = """
 class Dummy {
     static int Main() {
         System.IO.File.AppendAllText("invoked", "started\\n");
+        System.IO.File.WriteAllText("selected-uv", System.Environment.GetEnvironmentVariable("UV"));
         System.Console.WriteLine("diagnostic output");
         System.Console.Error.WriteLine("diagnostic error");
         return System.Environment.GetEnvironmentVariable("RTSP_PASS") == "fixture1" ? 0 : 17;
@@ -73,6 +74,24 @@ class WindowsLauncherTest(unittest.TestCase):
         self.assertNotIn(b"fixture1", result.stdout + result.stderr)
         self.assertTrue(self.invoked.is_file())
         return result
+
+    def test_only_first_uv_executable_on_path_reaches_go2rtc(self):
+        self.password.write_bytes(b"fixture1")
+        first = self.root / "另一个工具"
+        first.mkdir()
+        shutil.copyfile(self.root / "bin/uv.exe", first / "uv.exe")
+        for shell in dict.fromkeys(filter(None, (POWERSHELL, shutil.which("pwsh.exe")))):
+            for preferred, secondary in ((first, self.root / "bin"), (self.root / "bin", first)):
+                with self.subTest(shell=shell, preferred=preferred):
+                    marker = self.root / "selected-uv"
+                    marker.unlink(missing_ok=True)
+                    env = dict(os.environ, PATH=os.pathsep.join((str(preferred), str(secondary), os.environ["PATH"])))
+                    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", "deploy/start.ps1",
+                                             "-Foreground"], cwd=self.root, env=env, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0)
+                    selected = marker.read_text(encoding="utf-8-sig")
+                    self.assertNotIn(" ", selected, "expected one executable, not a list of matches")
+                    self.assertTrue((preferred / "uv.exe").samefile(selected))
 
     def test_background_diagnostics_keep_one_previous_nonempty_log_per_stream(self):
         logs = self.root / "logs"

@@ -12,7 +12,9 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $exe = Join-Path $root 'bin\go2rtc.exe'
 $cfg = Join-Path $root 'config\go2rtc.yaml'
 $passFile = Join-Path $root 'rtsp_pass.txt'
-$uvCmd = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue
+# Get-Command can return every matching application. Pass one executable
+# to go2rtc, following PATH order just like invoking uv.exe directly.
+$uvCmd = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $uvPath = if ($uvCmd) { $uvCmd.Source } else { Join-Path $env:USERPROFILE '.local\bin\uv.exe' }
 
 if ($root -match '\s' -or $uvPath -match '\s') {
